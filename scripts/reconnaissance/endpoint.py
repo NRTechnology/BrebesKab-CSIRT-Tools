@@ -28,6 +28,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse, urldefrag
+from xml.etree import ElementTree
 
 # Prevent scripts/reconnaissance/http.py from shadowing Python's stdlib http
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -441,6 +442,35 @@ def extract_text_endpoints(
     return count
 
 
+def extract_sitemap_endpoints(
+    text: str,
+    base_url: str,
+    hostname: str,
+    endpoints: dict[tuple[str, str], dict[str, Any]],
+) -> bool:
+    """Accept sitemap URL entries only when the response is sitemap XML."""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+        return False
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return False
+    namespace = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    if root.tag in {"sitemapindex", f"{namespace}sitemapindex"}:
+        return True
+    if root.tag not in {"urlset", f"{namespace}urlset"}:
+        return False
+    prefix = namespace if root.tag.startswith(namespace) else ""
+    for entry in root.findall(f"{prefix}url/{prefix}loc"):
+        raw_url = (entry.text or "").strip()
+        if urlparse(raw_url).scheme not in {"http", "https"}:
+            continue
+        url = normalize_endpoint(base_url, raw_url)
+        if url and not is_static_resource(url):
+            add_endpoint(endpoints, url=url, source="sitemap.xml", same_host=is_same_host(hostname, url))
+    return True
+
+
 def fetch(
     session: requests.Session,
     url: str,
@@ -519,15 +549,15 @@ def inspect_document(data: dict[str, Any]) -> None:
     sitemap_url = urljoin(target_url, "/sitemap.xml")
     sitemap_response, sitemap_error = fetch(session, sitemap_url)
 
-    if sitemap_response is not None and sitemap_response.status_code < 500:
-        endpoint["sources"]["sitemap_xml"] = True
-        extract_text_endpoints(
+    if sitemap_response is not None and sitemap_response.ok:
+        endpoint["sources"]["sitemap_xml"] = extract_sitemap_endpoints(
             sitemap_response.text,
             sitemap_response.url,
             hostname,
-            "sitemap.xml",
             endpoints,
         )
+        if not endpoint["sources"]["sitemap_xml"]:
+            sitemap_error = "Respons bukan XML sitemap yang valid."
 
     endpoint_list = list(endpoints.values())
     endpoint_list.sort(
