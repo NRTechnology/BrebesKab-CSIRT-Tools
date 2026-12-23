@@ -563,6 +563,9 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                 record["format"] = parser
                 record["structured"] = True
                 summary = extract_summary(redacted)
+                if rel == "01-preparation/roe/roe.yaml":
+                    # RoE rules reference permitted work, not recorded results.
+                    summary["checklist_ids"] = []
                 if (
                     rel == "02-reconnaissance/dns/dns.yaml"
                     and isinstance(redacted, dict)
@@ -570,6 +573,13 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                     and not summary["checklist_ids"]
                 ):
                     summary["checklist_ids"] = ["02-002"]
+                if (
+                    rel == "02-reconnaissance/network/network.yaml"
+                    and isinstance(redacted, dict)
+                    and isinstance(redacted.get("network"), dict)
+                    and not summary["checklist_ids"]
+                ):
+                    summary["checklist_ids"] = ["02-003"]
                 record["summary"] = summary
                 record["data"] = redacted
             except Exception as exc:
