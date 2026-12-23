@@ -325,6 +325,12 @@ def build_initial_document(target: dict[str, Any]) -> dict[str, Any]:
 
 def load_document() -> dict[str, Any]:
     path = output_file()
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Subdomain configuration belum tersedia: {path}\n"
+            "Jalankan terlebih dahulu:\n"
+            "  python scripts/reconnaissance/subdomain.py init"
+        )
     data = load_yaml(path)
 
     if data.get("schema_version") != SCHEMA_VERSION:
@@ -1562,6 +1568,15 @@ def remove() -> int:
 
 def init() -> int:
     context = project_context()
+    path = output_file()
+    if path.exists():
+        document = load_document()
+        print("[INFO] Subdomain Discovery sudah diinisialisasi.")
+        print(f"PROJECT: {document['project_id']}")
+        print(f"DOMAIN : {document['subdomain']['domain']}")
+        print(f"FILE   : {path}")
+        return 0
+
     target_path = target_file()
 
     target = load_yaml(target_path)
@@ -1583,12 +1598,12 @@ def init() -> int:
         return 1
 
     document = build_initial_document(target)
-    save_yaml(output_file(), document)
+    save_yaml(path, document)
 
     print("[PASS] Subdomain Discovery berhasil diinisialisasi.")
     print(f"PROJECT: {target_project_id}")
     print(f"DOMAIN : {document['subdomain']['domain']}")
-    print(f"FILE   : {output_file()}")
+    print(f"FILE   : {path}")
 
     return 0
 
