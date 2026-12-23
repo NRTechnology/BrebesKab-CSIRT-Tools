@@ -80,6 +80,7 @@ RECONNAISSANCE_SOURCES = {
     "02-reconnaissance/dns/dns.yaml": ("dns", "02-002"),
     "02-reconnaissance/network/network.yaml": ("network", "02-003"),
     "02-reconnaissance/technology/technology.yaml": ("technology", "02-004"),
+    "02-reconnaissance/http/http.yaml": ("http", "02-005"),
 }
 
 TEXT_EXTENSIONS = {
