@@ -1442,6 +1442,59 @@ def verify() -> int:
     return 0
 
 
+def record_owner_review(certificate: Path, owner_reference: str) -> int:
+    """Record a local SAN review backed by confirmation from the application owner."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    data = load_document()
+    block = data["subdomain"]
+    reference = owner_reference.strip()
+    if not reference:
+        raise ValueError("Referensi konfirmasi pemilik wajib diisi.")
+
+    certificate_bytes = certificate.read_bytes()
+    loader = (
+        x509.load_pem_x509_certificate
+        if certificate_bytes.lstrip().startswith(b"-----BEGIN CERTIFICATE-----")
+        else x509.load_der_x509_certificate
+    )
+    cert = loader(certificate_bytes)
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    except x509.ExtensionNotFound as exc:
+        raise ValueError("Sertifikat tidak memiliki Subject Alternative Name.") from exc
+    dns_names = sorted({name.lower().rstrip(".") for name in san.value.get_values_for_type(x509.DNSName)})
+    domain = block["domain"].lower().rstrip(".")
+    if dns_names != [domain]:
+        raise ValueError("SAN harus memuat hanya hostname target untuk penutupan ini.")
+
+    review = {
+        "status": "completed",
+        "method": "local-certificate-san-and-owner-inventory-confirmation",
+        "certificate_filename": certificate.name,
+        "certificate_sha256": cert.fingerprint(hashes.SHA256()).hex(),
+        "dns_names": dns_names,
+        "owner_reference": reference,
+    }
+    existing = block.get("owner_inventory_review", {})
+    if all(existing.get(key) == value for key, value in review.items()):
+        print("[INFO] Peninjauan SAN dan konfirmasi pemilik sudah tercatat.")
+        return 0
+    activity = record_activity(
+        phase="02-reconnaissance",
+        item="02-004",
+        action="Peninjauan SAN lokal dan konfirmasi inventaris pemilik tercatat",
+        status="completed",
+    )
+    review["activity_id"] = activity.activity_id
+    review["observed_at"] = now_iso()
+    block["owner_inventory_review"] = review
+    update_document(data)
+    print(f"[PASS] Peninjauan subdomain tercatat: {activity.activity_id}")
+    return 0
+
+
 def status() -> int:
     data = load_document()
     block = data["subdomain"]
@@ -1452,6 +1505,8 @@ def status() -> int:
     print(f"Project ID : {data.get('project_id', '-')}")
     print(f"Domain     : {block.get('domain', '-')}")
     print(f"Status     : {block.get('status', '-')}")
+    if block.get("owner_inventory_review"):
+        print("Owner inventory review: completed")
     print(
         "Candidates : "
         f"{summary.get('candidates_total', 0)}"
@@ -1658,6 +1713,12 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Menampilkan status.",
     )
+    review = subparsers.add_parser(
+        "record-owner-review",
+        help="Catat SAN sertifikat lokal dan konfirmasi pemilik bahwa tidak ada alias tambahan.",
+    )
+    review.add_argument("--certificate", type=Path, required=True)
+    review.add_argument("--owner-reference", required=True)
 
     subparsers.add_parser(
         "remove",
@@ -1688,6 +1749,8 @@ def main() -> int:
     }
 
     try:
+        if args.command == "record-owner-review":
+            return record_owner_review(args.certificate, args.owner_reference)
         return int(commands[args.command]())
 
     except KeyboardInterrupt:

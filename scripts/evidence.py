@@ -592,6 +592,12 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                     if isinstance(state, dict):
                         summary["checklist_ids"] = [checklist_id]
                         summary["status"] = state.get("status")
+                if rel == "02-reconnaissance/subdomain/subdomain.yaml" and isinstance(redacted, dict):
+                    state = redacted.get("subdomain", {})
+                    review = state.get("owner_inventory_review", {}) if isinstance(state, dict) else {}
+                    if isinstance(review, dict) and review.get("status") == "completed":
+                        summary["status"] = "completed"
+                        summary["assessment_result"] = review
                 record["summary"] = summary
                 record["data"] = redacted
             except Exception as exc:
@@ -1378,6 +1384,20 @@ def build_bundle(root: Path, project_id: str) -> dict[str, Any]:
                 "path": safe_rel(path, root),
                 "error": f"{type(exc).__name__}: {exc}",
             })
+
+    owner_review = next(
+        (rec.get("summary", {}).get("assessment_result") for rec in records
+         if rec["path"] == "02-reconnaissance/subdomain/subdomain.yaml"),
+        None,
+    )
+    if isinstance(owner_review, dict) and owner_review.get("status") == "completed":
+        for rec in records:
+            if rec["path"] != "evidence/2-004-subdomain-san.yaml":
+                continue
+            manual = rec.get("data", {})
+            if isinstance(manual, dict) and manual.get("certificate_sha256") == owner_review["certificate_sha256"]:
+                rec["summary"]["checklist_ids"] = []
+                rec["summary"]["requires_review"] = False
 
     checklist_records = derive_checklist_records(records)
 
