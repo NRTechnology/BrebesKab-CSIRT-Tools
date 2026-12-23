@@ -727,6 +727,7 @@ def calculate_high_level_counts(
     file_records: list[dict[str, Any]],
 ) -> dict[str, Any]:
     completed = 0
+    partial = 0
     incomplete = 0
     findings = 0
     reviews = 0
@@ -744,6 +745,8 @@ def calculate_high_level_counts(
             completed += 1
         else:
             incomplete += 1
+            if "partial" in statuses or "partial" in results:
+                partial += 1
 
         if True in item["findings"]:
             findings += 1
@@ -754,6 +757,8 @@ def calculate_high_level_counts(
 
     return {
         "checklist_count": len(checklist_records),
+        "executed_checklists": completed + partial,
+        "partial_checklists": partial,
         "completed_checklists": completed,
         "incomplete_checklists": incomplete,
         "checklists_with_finding_true": findings,
@@ -1395,6 +1400,8 @@ def print_status(bundle: dict[str, Any]) -> None:
     print("-" * 72)
     print(f"Source files: {counts['file_count']}")
     print(f"Checklists  : {counts['checklist_count']}")
+    print(f"Executed    : {counts['executed_checklists']}")
+    print(f"Partial     : {counts['partial_checklists']}")
     print(f"Completed   : {counts['completed_checklists']}")
     print(f"Incomplete  : {counts['incomplete_checklists']}")
     print(f"Findings    : {counts['checklists_with_finding_true']}")

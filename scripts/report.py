@@ -840,6 +840,8 @@ def extract_metrics(
     computed = {
         "source_files": len(source_files),
         "checklists": len(checklists),
+        "executed": sum(status in completed_statuses or status == "partial" for status in statuses),
+        "partial": statuses.count("partial"),
         "completed": sum(status in completed_statuses for status in statuses),
         "incomplete": sum(status in incomplete_statuses for status in statuses),
         "findings": len(findings),
@@ -861,6 +863,8 @@ def extract_metrics(
     fallback_map = {
         "source_files": "file_count",
         "checklists": "checklist_count",
+        "executed": "executed_checklists",
+        "partial": "partial_checklists",
         "completed": "completed_checklists",
         "incomplete": "incomplete_checklists",
         "checklists_with_finding": "checklists_with_finding_true",
@@ -871,7 +875,8 @@ def extract_metrics(
             if counts.get(aggregate_key) is not None:
                 computed[key] = counts[aggregate_key]
         elif computed[key] == 0 and not checklists and key in {
-            "checklists", "completed", "incomplete", "checklists_with_finding", "review"
+            "checklists", "executed", "partial", "completed", "incomplete",
+            "checklists_with_finding", "review"
         }:
             if counts.get(aggregate_key) is not None:
                 computed[key] = counts[aggregate_key]
@@ -2491,6 +2496,8 @@ def add_appendix_metrics(
     rows = [
         ["Source files", metrics["source_files"]],
         ["Checklists", metrics["checklists"]],
+        ["Executed (complete or partial result)", metrics["executed"]],
+        ["Partial result", metrics["partial"]],
         ["Completed", metrics["completed"]],
         ["Incomplete", metrics["incomplete"]],
         ["Confirmed findings", metrics["findings"]],
