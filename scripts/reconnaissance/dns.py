@@ -277,6 +277,7 @@ def _save_dns(context: ProjectContext, data: dict[str, Any]) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
 
     data["schema_version"] = "1.0"
+    data["checklist_id"] = "02-002"
     data["project_id"] = context.project_id
     data["updated_at"] = _now()
 

@@ -562,7 +562,15 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                 redacted = redact_value(obj)
                 record["format"] = parser
                 record["structured"] = True
-                record["summary"] = extract_summary(redacted)
+                summary = extract_summary(redacted)
+                if (
+                    rel == "02-reconnaissance/dns/dns.yaml"
+                    and isinstance(redacted, dict)
+                    and isinstance(redacted.get("dns"), dict)
+                    and not summary["checklist_ids"]
+                ):
+                    summary["checklist_ids"] = ["02-002"]
+                record["summary"] = summary
                 record["data"] = redacted
             except Exception as exc:
                 # Parse errors remain meaningful for files that are expected
