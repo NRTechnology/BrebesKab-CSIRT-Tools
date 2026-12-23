@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from getpass import getuser
 from pathlib import Path
 from typing import Optional
 
@@ -112,7 +113,11 @@ def _ensure_log_file(context: ProjectContext) -> Path:
 
 def _read_records(context: ProjectContext) -> list[ActivityRecord]:
     """Read valid activity records from the active project's log."""
-    log_path = context.activity_log_path
+    return read_activity_log(context.activity_log_path)
+
+
+def read_activity_log(log_path: Path) -> list[ActivityRecord]:
+    """Read the canonical timeline from an explicitly selected project."""
 
     if not log_path.is_file():
         return []
@@ -205,7 +210,7 @@ def record_activity(
     item = item.strip()
     action = action.strip()
     status = status.strip().lower()
-    operator = operator.strip()
+    operator = operator.strip() or getuser()
 
     if not phase:
         raise ActivityError("Phase tidak boleh kosong.")

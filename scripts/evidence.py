@@ -46,6 +46,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 try:
+    from .activity import read_activity_log
+except ImportError:
+    from activity import read_activity_log
+
+try:
     import yaml
 except ImportError:
     print("[ERROR] PyYAML is required. Install with: python -m pip install pyyaml")
@@ -60,6 +65,21 @@ SCRIPT_VERSION = "1.0.0"
 DEFAULT_PROJECT_ID = "PENTEST-2026-002"
 DEFAULT_PROJECT_RELATIVE = Path("projects") / DEFAULT_PROJECT_ID
 ACTIVE_PROJECT_FILENAME = Path(".runtime") / "active-project.yaml"
+
+PREPARATION_SOURCES = {
+    "01-001": "01-preparation/authorization/authorization.yaml",
+    "01-002": "01-preparation/scope/scope.yaml",
+    "01-003": "01-preparation/roe/roe.yaml",
+    "01-004": "01-preparation/contacts/contacts.yaml",
+    "01-005": "01-preparation/account/accounts.yaml",
+    "01-006": "01-preparation/backup/backups.yaml",
+}
+
+RECONNAISSANCE_SOURCES = {
+    "02-reconnaissance/target/target.yaml": ("target", "02-001"),
+    "02-reconnaissance/dns/dns.yaml": ("dns", "02-002"),
+    "02-reconnaissance/network/network.yaml": ("network", "02-003"),
+}
 
 TEXT_EXTENSIONS = {
     ".yaml", ".yml", ".json", ".txt", ".md", ".log", ".csv",
@@ -566,20 +586,12 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                 if rel == "01-preparation/roe/roe.yaml":
                     # RoE rules reference permitted work, not recorded results.
                     summary["checklist_ids"] = []
-                if (
-                    rel == "02-reconnaissance/dns/dns.yaml"
-                    and isinstance(redacted, dict)
-                    and isinstance(redacted.get("dns"), dict)
-                    and not summary["checklist_ids"]
-                ):
-                    summary["checklist_ids"] = ["02-002"]
-                if (
-                    rel == "02-reconnaissance/network/network.yaml"
-                    and isinstance(redacted, dict)
-                    and isinstance(redacted.get("network"), dict)
-                    and not summary["checklist_ids"]
-                ):
-                    summary["checklist_ids"] = ["02-003"]
+                if rel in RECONNAISSANCE_SOURCES and isinstance(redacted, dict):
+                    section, checklist_id = RECONNAISSANCE_SOURCES[rel]
+                    state = redacted.get(section)
+                    if isinstance(state, dict):
+                        summary["checklist_ids"] = [checklist_id]
+                        summary["status"] = state.get("status")
                 record["summary"] = summary
                 record["data"] = redacted
             except Exception as exc:
@@ -1295,6 +1307,55 @@ manusia sebelum laporan ditandatangani.
 """
 
 
+def build_traceability(
+    root: Path,
+    project_id: str,
+    records: list[dict[str, Any]],
+    checklists: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    timeline = read_activity_log(root / "timeline" / "activity.log")
+    sources = {record["path"]: record for record in records}
+    activities = defaultdict(list)
+    for entry in timeline:
+        # Some legacy modules omit the leading zero in the activity item.
+        phase, separator, item = entry.item.partition("-")
+        identifier = f"{int(phase):02d}-{item}" if separator and phase.isdigit() else entry.item
+        activities[(entry.phase, identifier)].append(entry)
+
+    preparation = {}
+    for item, path in PREPARATION_SOURCES.items():
+        source = sources.get(path, {})
+        entries = activities[("01-preparation", item)]
+        preparation[item] = {
+            "project_id": project_id,
+            "source_files": [path] if source else [],
+            "document_status": source.get("summary", {}).get("status"),
+            "activity_ids": [entry.activity_id for entry in entries],
+            "latest_activity_status": entries[-1].status if entries else None,
+        }
+
+    for item, record in checklists.items():
+        phase = int(item.split("-", 1)[0])
+        directory_prefix = f"{phase:02d}-"
+        identifier = f"{phase:02d}-{item.split('-', 1)[1]}"
+        record["project_id"] = project_id
+        record["activity_ids"] = [
+            entry.activity_id
+            for (directory, checklist_id), entries in activities.items()
+            if directory.startswith(directory_prefix) and checklist_id == identifier
+            for entry in entries
+        ]
+
+    return {
+        "schema": "brebeskab-csirt-evidence-traceability/v1",
+        "preparation": preparation,
+        "activities_without_operator": [
+            entry.activity_id for entry in timeline
+            if not entry.operator or entry.operator.startswith("[")
+        ],
+    }
+
+
 def build_bundle(root: Path, project_id: str) -> dict[str, Any]:
     output_root = root / "23-final-sign-off"
 
@@ -1338,6 +1399,7 @@ def build_bundle(root: Path, project_id: str) -> dict[str, Any]:
                 checklist_records, records
             ),
             "checklists": checklist_records,
+            "traceability": build_traceability(root, project_id, records, checklist_records),
             "findings": aggregate_findings(records),
             "reviews": extract_reviews(records),
             "parse_errors": parse_errors,
@@ -1424,6 +1486,10 @@ def print_status(bundle: dict[str, Any]) -> None:
     print(f"Incomplete  : {counts['incomplete_checklists']}")
     print(f"Findings    : {counts['checklists_with_finding_true']}")
     print(f"Review      : {counts['checklists_with_review_true']}")
+    traceability = bundle["aggregate"]["traceability"]
+    preparation = traceability["preparation"].values()
+    print(f"Preparation records: {sum(bool(item['source_files'] and item['activity_ids']) for item in preparation)}")
+    print(f"Activities without operator: {len(traceability['activities_without_operator'])}")
     print("-" * 72)
 
     if bundle["aggregate"]["parse_errors"]:
