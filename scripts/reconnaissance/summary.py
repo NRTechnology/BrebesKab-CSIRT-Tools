@@ -172,6 +172,10 @@ def module_status(name: str, data: dict[str, Any]) -> str:
 
     if isinstance(nested, dict):
         status = nested.get("status")
+        if name == "technology" and status == "not-started":
+            observation = nested.get("recorded_server_header")
+            if isinstance(observation, dict) and observation.get("status") == "partial":
+                return "partial"
         if name == "subdomain" and status == "not-started":
             review = nested.get("owner_inventory_review")
             if isinstance(review, dict) and review.get("status") == "completed":

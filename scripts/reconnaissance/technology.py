@@ -1338,6 +1338,51 @@ def identify(
     return data
 
 
+def record_server_header(
+    value: str, source: str, *, context: ProjectContext,
+) -> str:
+    """Record a Server header already observed by the operator."""
+    value = value.strip()
+    source = source.strip()
+    if not value or len(value) > 500 or any(ord(char) < 32 for char in value):
+        raise TechnologyError("Nilai header Server harus berupa satu baris.")
+    source_path = context.project_path / source
+    try:
+        source_path.resolve().relative_to(context.project_path.resolve())
+    except ValueError as exc:
+        raise TechnologyError("Sumber harus berada di dalam folder proyek.") from exc
+    if not source or not source_path.is_file():
+        raise TechnologyError("File sumber evidence tidak ditemukan.")
+
+    data = _load_technology(context)
+    technology = data["technology"]
+    observation = {
+        "checklist_id": "02-004",
+        "status": "partial",
+        "server": value,
+        "related_evidence": source_path.resolve().relative_to(context.project_path.resolve()).as_posix(),
+        "source_type": "operator-supplied-response-header",
+        "technology_indicators": _identify_from_headers({"server": value}),
+        "limitations": "Satu header respons. Backend aplikasi belum dikonfirmasi.",
+    }
+    existing = technology.get("recorded_server_header", {})
+    if existing.get("activity_id") and all(existing.get(key) == val for key, val in observation.items()):
+        return existing["activity_id"]
+
+    activity = record_activity(
+        phase="02-reconnaissance",
+        item="02-004",
+        action="Indikasi teknologi dari header Server dicatat",
+        status="completed",
+        context=context,
+    )
+    observation["activity_id"] = activity.activity_id
+    observation["recorded_at"] = _now()
+    technology["recorded_server_header"] = observation
+    _save_technology(context, data)
+    return activity.activity_id
+
+
 def validate(
     *,
     context: Optional[ProjectContext] = None,
@@ -1613,6 +1658,7 @@ def print_help() -> None:
         "Usage:\n"
         "  python scripts/reconnaissance/technology.py init\n"
         "  python scripts/reconnaissance/technology.py identify\n"
+        "  python scripts/reconnaissance/technology.py record-server-header <VALUE> <SOURCE>\n"
         "  python scripts/reconnaissance/technology.py list\n"
         "  python scripts/reconnaissance/technology.py show\n"
         "  python scripts/reconnaissance/technology.py verify\n"
@@ -1652,6 +1698,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         context = require_active_project()
+
+        if command == "record-server-header":
+            if len(args) != 3:
+                raise TechnologyError("Gunakan: record-server-header <VALUE> <SOURCE>")
+            print(f"[PASS] Header Server tercatat: {record_server_header(args[1], args[2], context=context)}")
+            return 0
 
         if command == "init":
             path = initialize(context=context)

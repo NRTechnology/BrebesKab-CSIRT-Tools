@@ -79,6 +79,7 @@ RECONNAISSANCE_SOURCES = {
     "02-reconnaissance/target/target.yaml": ("target", "02-001"),
     "02-reconnaissance/dns/dns.yaml": ("dns", "02-002"),
     "02-reconnaissance/network/network.yaml": ("network", "02-003"),
+    "02-reconnaissance/technology/technology.yaml": ("technology", "02-004"),
 }
 
 TEXT_EXTENSIONS = {
@@ -598,6 +599,14 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                     if isinstance(review, dict) and review.get("status") == "completed":
                         summary["status"] = "completed"
                         summary["assessment_result"] = review
+                if rel == "02-reconnaissance/technology/technology.yaml" and isinstance(redacted, dict):
+                    state = redacted.get("technology", {})
+                    observation = state.get("recorded_server_header") if isinstance(state, dict) else None
+                    if isinstance(observation, dict) and state.get("status") == "not-started":
+                        summary["checklist_ids"] = ["02-004"]
+                        summary["status"] = "partial"
+                        summary["assessment_result"] = observation
+                        summary["requires_review"] = True
                 record["summary"] = summary
                 record["data"] = redacted
             except Exception as exc:
@@ -1351,6 +1360,21 @@ def build_traceability(
             if directory.startswith(directory_prefix) and checklist_id == identifier
             for entry in entries
         ]
+        # These two legacy checklist IDs share a normalized activity item.
+        # Link recorded observations using their explicit activity ID.
+        if item in {"2-004", "02-004"}:
+            known_ids = {entry.activity_id for entry in timeline}
+            record["activity_ids"] = [
+                result["activity_id"]
+                for result in record["assessment_results"]
+                if isinstance(result, dict) and result.get("activity_id") in known_ids
+            ]
+            if item == "02-004":
+                record["activity_ids"].extend(
+                    entry.activity_id
+                    for entry in activities[("02-reconnaissance", "02-004")]
+                    if entry.action.startswith("Technology identification ")
+                )
 
     return {
         "schema": "brebeskab-csirt-evidence-traceability/v1",
