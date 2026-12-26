@@ -2019,7 +2019,9 @@ def cmd_verify() -> int:
 def cmd_status() -> int:
     path = admin_file()
     if not path.exists():
-        print("[INFO] Administrative Service Exposure belum ada.")
+        print(f"[INFO] Administrative Service Exposure belum diinisialisasi: {path}")
+        print("Jalankan terlebih dahulu:")
+        print("  python scripts/infrastructure/admin.py init")
         return 0
 
     data = load_yaml(path, "admin.yaml")
@@ -2111,6 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure Administrative Service Exposure - checklist 3-004",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -2131,7 +2134,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "init":

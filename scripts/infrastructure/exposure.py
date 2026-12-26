@@ -14,7 +14,7 @@ Purpose:
 
 Design:
     - Does NOT perform network scanning.
-    - Reads 02-reconnaissance/network/network.yaml as the observed-open baseline.
+    - Reads 03-infrastructure/portscan/portscan.yaml as the observed-open baseline.
     - Reads 01-preparation/scope/scope.yaml as the authorization boundary.
     - Reads 03-infrastructure/service/service.yaml for service metadata when
       available.
@@ -98,6 +98,7 @@ SCOPE_FILE = "scope.yaml"
 
 NETWORK_DIR = "network"
 NETWORK_FILE = "network.yaml"
+PORT_INVENTORY_PATH = Path("03-infrastructure/portscan/portscan.yaml")
 
 SERVICE_DIR = "service"
 SERVICE_FILE = "service.yaml"
@@ -295,12 +296,21 @@ def load_network() -> dict[str, Any]:
             "Jalankan network.py terlebih dahulu."
         )
 
-    ports = network.get("ports")
-    if not isinstance(ports, list):
-        raise ExposureAnalysisError(
-            "Field network.ports pada network.yaml harus berupa list."
-        )
+    return data
 
+
+def load_port_inventory(target: dict[str, str]) -> dict[str, Any]:
+    data = load_yaml(project_root() / PORT_INVENTORY_PATH, "portscan.yaml")
+    require_project_id(data, "portscan.yaml")
+    scan = nested_payload(data, "port_scan")
+    if data.get("checklist_id") != "03-001" or scan.get("status") != "completed":
+        raise ExposureAnalysisError("Evidence portscan.yaml harus memuat 03-001 berstatus completed.")
+    if scan.get("hostname") != target["hostname"] or (
+        scan.get("target_ip") and scan["target_ip"] != target["target_ip"]
+    ):
+        raise ExposureAnalysisError("Target portscan.yaml tidak sesuai dengan network.yaml.")
+    if not isinstance(scan.get("ports"), list):
+        raise ExposureAnalysisError("Field port_scan.ports pada portscan.yaml harus berupa list.")
     return data
 
 
@@ -466,13 +476,7 @@ def collect_service_index(
     return index
 
 
-def collect_open_ports(network_data: dict[str, Any]) -> list[dict[str, Any]]:
-    network = nested_payload(network_data, "network")
-    ports = network.get("ports")
-
-    if not isinstance(ports, list):
-        raise ExposureAnalysisError("network.ports harus berupa list.")
-
+def collect_open_ports(ports: list[Any]) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     for item in ports:
@@ -575,8 +579,9 @@ def build_document(
     status: str,
 ) -> dict[str, Any]:
     target = get_target_metadata(network_data)
+    inventory = load_port_inventory(target)
     authorized_ports, scope_items = get_scope_ports(scope_data)
-    open_ports = collect_open_ports(network_data)
+    open_ports = collect_open_ports(inventory["port_scan"]["ports"])
     service_index = collect_service_index(service_data)
 
     results = [
@@ -615,8 +620,10 @@ def build_document(
             "environment": target["environment"],
             "assessment_type": target["assessment_type"],
             "scope_reference": target["scope_reference"],
-            "method": "evidence correlation: network + scope + service",
+            "method": "evidence correlation: port inventory + network + scope + service",
             "source_network": "02-reconnaissance/network/network.yaml",
+            "source_portscan": PORT_INVENTORY_PATH.as_posix(),
+            "source_portscan_activity_id": inventory.get("activity_id"),
             "source_scope": "01-preparation/scope/scope.yaml",
             "source_service": "03-infrastructure/service/service.yaml",
             "source_status": {
@@ -626,6 +633,7 @@ def build_document(
                     )
                 ).strip().lower(),
                 "service": source_service_status,
+                "portscan": inventory["port_scan"]["status"],
             },
             "scope_items": scope_items,
             "authorized_ports": sorted(authorized_ports),
@@ -648,7 +656,14 @@ def build_document(
 
 
 def load_exposure() -> dict[str, Any]:
-    data = load_yaml(exposure_file(), "exposure.yaml")
+    path = exposure_file()
+    if not path.exists():
+        raise ExposureAnalysisError(
+            f"Exposure Analysis belum diinisialisasi: {path}\n"
+            "Jalankan terlebih dahulu:\n"
+            "  python scripts/infrastructure/exposure.py init"
+        )
+    data = load_yaml(path, "exposure.yaml")
     require_project_id(data, "exposure.yaml")
 
     exposure = nested_payload(data, "exposure")
@@ -973,7 +988,7 @@ def cmd_version() -> int:
     print(f"Checklist: {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Schema   : {SCHEMA_VERSION}")
     print("Method   : Evidence correlation only")
-    print("Baseline : 02-reconnaissance/network/network.yaml")
+    print(f"Baseline : {PORT_INVENTORY_PATH.as_posix()}")
     print("Scope    : 01-preparation/scope/scope.yaml")
     print("Service  : 03-infrastructure/service/service.yaml")
     return 0
@@ -997,7 +1012,7 @@ def print_help() -> None:
         "  python scripts/infrastructure/exposure.py version\n"
         "\n"
         "Design:\n"
-        "  - Uses completed Recon network.yaml as the observed-open baseline.\n"
+        "  - Uses completed portscan.yaml as the observed-open baseline.\n"
         "  - Uses preparation scope.yaml as the authorization boundary.\n"
         "  - Uses service.yaml as service metadata when available.\n"
         "  - Does not perform scanning or exploitation.\n"
@@ -1010,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure Unnecessary Port Exposure - checklist 3-003",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -1030,7 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
 
