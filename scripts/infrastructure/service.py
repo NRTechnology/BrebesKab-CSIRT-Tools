@@ -941,7 +941,14 @@ def empty_document(
 
 
 def load_service() -> dict[str, Any]:
-    data = load_yaml(service_file(), "service.yaml")
+    path = service_file()
+    if not path.exists():
+        raise ServiceEnumerationError(
+            f"Service Enumeration belum diinisialisasi: {path}\n"
+            "Jalankan terlebih dahulu:\n"
+            "  python scripts/infrastructure/service.py init"
+        )
+    data = load_yaml(path, "service.yaml")
 
     require_project_id(data, "service.yaml")
 
@@ -1504,6 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure Service Enumeration - checklist 3-002",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -1524,7 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command in {"help"}:
+        if args.show_help or args.command == "help":
             print_help()
             return 0
 
