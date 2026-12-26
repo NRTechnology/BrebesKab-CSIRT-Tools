@@ -5,7 +5,7 @@ Infrastructure - Infrastructure Summary
 
 Phase : 03 Infrastructure
 Item  : 03-011 Infrastructure Summary
-Version: 1.0.1
+Version: 1.0.2
 
 Purpose:
     Consolidate the completed infrastructure assessment results into one
@@ -26,18 +26,18 @@ Design:
 
 Infrastructure checklists:
     03-001 TCP port scanning
-    3-002 Service enumeration
-    3-003 Unnecessary port exposure
-    3-004 Administrative service exposure
-    3-005 IPv6 exposure
-    3-006 HTTP configuration
-    3-007 HTTPS configuration
-    3-008 TLS protocol
-    3-009 TLS cipher
-    3-010 Certificate validation
+    03-002 Service enumeration
+    03-003 Unnecessary port exposure
+    03-004 Administrative service exposure
+    03-005 IPv6 exposure
+    03-006 HTTP configuration
+    03-007 HTTPS configuration
+    03-008 TLS protocol
+    03-009 TLS cipher
+    03-010 Certificate validation
 
 Input documents:
-    02-reconnaissance/network/network.yaml
+    03-infrastructure/portscan/portscan.yaml (legacy network fallback)
     03-infrastructure/service/service.yaml
     03-infrastructure/exposure/exposure.yaml
     03-infrastructure/admin/admin.yaml
@@ -75,10 +75,15 @@ import yaml
 
 from activity import record_activity
 from context import require_active_project
-from infrastructure.portscan import CHECKLIST_ID as PORT_CHECKLIST_ID, RESULT_PATH, read_legacy_evidence
+from infrastructure.portscan import RESULT_PATH, read_legacy_evidence
 
 
-VERSION = "1.0.1"
+class SummaryDumper(yaml.SafeDumper):
+    def ignore_aliases(self, data):
+        return True
+
+
+VERSION = "1.0.2"
 
 INFRA_DIR_NAME = "03-infrastructure"
 SUMMARY_DIR_NAME = "summary"
@@ -92,70 +97,70 @@ VALID_STATUSES = {
 
 CHECKLISTS = (
     {
-        "id": PORT_CHECKLIST_ID,
+        "id": "03-001",
         "name": "TCP port scanning",
-        "source_key": "network",
+        "source_key": "port_scan",
         "relative_path": RESULT_PATH,
         "root_key": "port_scan",
     },
     {
-        "id": "3-002",
+        "id": "03-002",
         "name": "Service enumeration",
         "source_key": "service",
         "relative_path": Path(INFRA_DIR_NAME) / "service" / "service.yaml",
         "root_key": "service",
     },
     {
-        "id": "3-003",
+        "id": "03-003",
         "name": "Unnecessary port exposure",
         "source_key": "exposure",
         "relative_path": Path(INFRA_DIR_NAME) / "exposure" / "exposure.yaml",
         "root_key": "exposure",
     },
     {
-        "id": "3-004",
+        "id": "03-004",
         "name": "Administrative service exposure",
         "source_key": "admin",
         "relative_path": Path(INFRA_DIR_NAME) / "admin" / "admin.yaml",
         "root_key": "admin",
     },
     {
-        "id": "3-005",
+        "id": "03-005",
         "name": "IPv6 exposure",
         "source_key": "ipv6",
         "relative_path": Path(INFRA_DIR_NAME) / "ipv6" / "ipv6.yaml",
         "root_key": "ipv6",
     },
     {
-        "id": "3-006",
+        "id": "03-006",
         "name": "HTTP configuration",
         "source_key": "http",
         "relative_path": Path(INFRA_DIR_NAME) / "http" / "http.yaml",
         "root_key": "http",
     },
     {
-        "id": "3-007",
+        "id": "03-007",
         "name": "HTTPS configuration",
         "source_key": "https",
         "relative_path": Path(INFRA_DIR_NAME) / "https" / "https.yaml",
         "root_key": "https",
     },
     {
-        "id": "3-008",
+        "id": "03-008",
         "name": "TLS protocol",
         "source_key": "tls",
         "relative_path": Path(INFRA_DIR_NAME) / "tls" / "tls.yaml",
         "root_key": "tls",
     },
     {
-        "id": "3-009",
+        "id": "03-009",
         "name": "TLS cipher",
         "source_key": "tls",
         "relative_path": Path(INFRA_DIR_NAME) / "tls" / "tls.yaml",
         "root_key": "tls",
     },
     {
-        "id": "3-010",
+        "id": "03-010",
         "name": "Certificate validation",
         "source_key": "certificate",
         "relative_path": Path(INFRA_DIR_NAME) / "certificate" / "certificate.yaml",
@@ -164,7 +169,7 @@ CHECKLISTS = (
 )
 
 UNIQUE_SOURCE_KEYS = (
-    "network",
+    "port_scan",
     "service",
     "exposure",
     "admin",
@@ -210,12 +215,13 @@ def save_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with path.open("w", encoding="utf-8", newline="\n") as handle:
-        yaml.safe_dump(
+        yaml.dump(
             data,
             handle,
             allow_unicode=True,
             sort_keys=False,
             default_flow_style=False,
+            Dumper=SummaryDumper,
         )
 
 
@@ -239,7 +245,7 @@ def load_source_documents() -> dict[str, dict[str, Any]]:
 
     for source_key in UNIQUE_SOURCE_KEYS:
         path = source_path(source_key)
-        if source_key == "network" and not path.exists():
+        if source_key == "port_scan" and not path.exists():
             ctx = project_context()
             documents[source_key] = read_legacy_evidence(ctx.project_path, ctx.project_id)
         else:
@@ -249,7 +255,7 @@ def load_source_documents() -> dict[str, dict[str, Any]]:
 
 
 def get_module_payload(name: str, data: dict[str, Any]) -> dict[str, Any]:
-    nested = data.get("port_scan" if name == "network" else name)
+    nested = data.get(name)
 
     if isinstance(nested, dict):
         return nested
@@ -262,7 +268,7 @@ def module_status(name: str, data: dict[str, Any]) -> str:
     status = payload.get("status")
 
     if isinstance(status, str):
-        if name == "network" and status == "not-run":
+        if name == "port_scan" and status == "not-run":
             return "not-started"
         return status.strip().lower()
 
@@ -385,10 +391,10 @@ def requires_review_for(
 ) -> bool:
     payload = get_module_payload(source_key, data)
 
-    if source_key == "tls" and checklist_id in {"3-008", "3-009"}:
+    if source_key == "tls" and checklist_id in {"03-008", "03-009"}:
         assessment = payload.get("assessment")
         if isinstance(assessment, dict):
-            section_name = "protocol" if checklist_id == "3-008" else "cipher"
+            section_name = "protocol" if checklist_id == "03-008" else "cipher"
             section = assessment.get(section_name)
             if isinstance(section, dict):
                 value = section.get("requires_review")
@@ -429,10 +435,10 @@ def result_for(
 ) -> str:
     payload = get_module_payload(source_key, data)
 
-    if source_key == "tls" and checklist_id in {"3-008", "3-009"}:
+    if source_key == "tls" and checklist_id in {"03-008", "03-009"}:
         assessment = payload.get("assessment")
         if isinstance(assessment, dict):
-            section_name = "protocol" if checklist_id == "3-008" else "cipher"
+            section_name = "protocol" if checklist_id == "03-008" else "cipher"
             section = assessment.get(section_name)
             if isinstance(section, dict):
                 result = section.get("result")
@@ -458,7 +464,13 @@ def result_for(
         if isinstance(result, str) and result.strip():
             return result.strip()
 
-    return ""
+    for container in (payload, data):
+        result = container.get("result")
+        if isinstance(result, str) and result.strip():
+            return result.strip()
+    if requires_review_for(source_key, data, checklist_id):
+        return "requires-review"
+    return "not-reported"
 
 
 def build_checklist_records(
@@ -479,7 +491,7 @@ def build_checklist_records(
             "name": checklist["name"],
             "source": (
                 payload.get("source", str(checklist["relative_path"]))
-                if source_key == "network" and not source_path(source_key).is_file()
+                if source_key == "port_scan" and not source_path(source_key).is_file()
                 else str(checklist["relative_path"])
             ).replace("\\", "/"),
             "source_key": source_key,
@@ -496,14 +508,14 @@ def build_checklist_records(
             ),
         }
 
-        if checklist["id"] in {"3-008", "3-009"}:
+        if checklist["id"] in {"03-008", "03-009"}:
             record["focus"] = (
                 "Accepted TLS protocol versions"
-                if checklist["id"] == "3-008"
+                if checklist["id"] == "03-008"
                 else "Accepted TLS cipher suites"
             )
 
-            if checklist["id"] == "3-008":
+            if checklist["id"] == "03-008":
                 protocol = assessment.get("protocol", {})
                 if isinstance(protocol, dict):
                     record["accepted"] = normalize_list(
@@ -513,7 +525,7 @@ def build_checklist_records(
                         protocol.get("rejected_legacy")
                     )
 
-            if checklist["id"] == "3-009":
+            if checklist["id"] == "03-009":
                 cipher = assessment.get("cipher", {})
                 if isinstance(cipher, dict):
                     record["coverage"] = cipher.get("coverage")
@@ -526,7 +538,7 @@ def build_checklist_records(
                         + normalize_list(cipher.get("unknown_observed"))
                     )
 
-        if checklist["id"] == "3-003":
+        if checklist["id"] == "03-003":
             summary = payload.get("summary", {})
             if isinstance(summary, dict):
                 record["observed_open_ports"] = summary.get(
@@ -540,7 +552,7 @@ def build_checklist_records(
                 )
                 record["review_count"] = summary.get("requires_review")
 
-        if checklist["id"] == "3-004":
+        if checklist["id"] == "03-004":
             summary = payload.get("summary", {})
             if isinstance(summary, dict):
                 record["web_management_candidates"] = summary.get(
@@ -551,7 +563,7 @@ def build_checklist_records(
                 )
                 record["review_count"] = summary.get("requires_review")
 
-        if checklist["id"] == "3-005":
+        if checklist["id"] == "03-005":
             summary = payload.get("summary", {})
             if isinstance(summary, dict):
                 record["ipv6_addresses"] = summary.get(
@@ -561,7 +573,7 @@ def build_checklist_records(
                     "open_ipv6_services"
                 )
 
-        if checklist["id"] == "3-006":
+        if checklist["id"] == "03-006":
             record["initial_status_code"] = assessment.get(
                 "initial_status_code"
             )
@@ -572,7 +584,7 @@ def build_checklist_records(
                 "served_over_http"
             )
 
-        if checklist["id"] == "3-007":
+        if checklist["id"] == "03-007":
             record["initial_status_code"] = assessment.get(
                 "initial_status_code"
             )
@@ -589,7 +601,7 @@ def build_checklist_records(
                 "redirects_to_http"
             )
 
-        if checklist["id"] == "3-010":
+        if checklist["id"] == "03-010":
             record["hostname"] = (
                 assessment.get("hostname", {})
                 if isinstance(assessment.get("hostname"), dict)
@@ -616,7 +628,7 @@ def build_review_items(
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
 
-    # 3-003
+    # 03-003
     exposure = documents["exposure"].get("exposure", documents["exposure"])
     exposure_summary = (
         exposure.get("summary", {})
@@ -629,7 +641,7 @@ def build_review_items(
         if isinstance(count, (int, float)) and count > 0:
             items.append(
                 {
-                    "checklist": "3-003",
+                    "checklist": "03-003",
                     "name": "Unnecessary port exposure",
                     "result": "requires-review",
                     "requires_review": True,
@@ -641,7 +653,7 @@ def build_review_items(
                 }
             )
 
-    # 3-004
+    # 03-004
     admin = documents["admin"].get("admin", documents["admin"])
     admin_summary = (
         admin.get("summary", {})
@@ -658,7 +670,7 @@ def build_review_items(
             )
             items.append(
                 {
-                    "checklist": "3-004",
+                    "checklist": "03-004",
                     "name": "Administrative service exposure",
                     "result": "requires-review",
                     "requires_review": True,
@@ -671,7 +683,7 @@ def build_review_items(
                 }
             )
 
-    # 3-006
+    # 03-006
     http = documents["http"].get("http", documents["http"])
     http_assessment = (
         http.get("assessment", {})
@@ -689,18 +701,18 @@ def build_review_items(
 
         items.append(
             {
-                "checklist": "3-006",
+                "checklist": "03-006",
                 "name": "HTTP configuration",
                 "result": result,
                 "requires_review": True,
                 "detail": (
                     "HTTP behavior requires review according to the "
-                    "3-006 assessment evidence."
+                    "03-006 assessment evidence."
                 ),
             }
         )
 
-    # 3-009
+    # 03-009
     tls = documents["tls"].get("tls", documents["tls"])
     tls_assessment = (
         tls.get("assessment", {})
@@ -716,7 +728,7 @@ def build_review_items(
     if isinstance(cipher, dict) and cipher.get("requires_review") is True:
         items.append(
             {
-                "checklist": "3-009",
+                "checklist": "03-009",
                 "name": "TLS cipher",
                 "result": str(
                     cipher.get(
@@ -772,7 +784,7 @@ def build_review_items(
 def build_highlights(
     documents: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    network = get_module_payload("network", documents["network"])
+    network = get_module_payload("port_scan", documents["port_scan"])
     service = documents["service"].get(
         "service",
         documents["service"],
@@ -869,12 +881,11 @@ def build_highlights(
     )
 
     observed_open_ports = (
-        network_summary.get("open_ports")
-        or network_summary.get("observed_open_ports")
+        network_summary.get("open_ports", network_summary.get("observed_open_ports"))
     )
 
-    # The reconnaissance network artifact stores the port observations
-    # directly under network.ports and does not require a network.summary
+    # The portscan artifact stores the port observations
+    # directly under port_scan.ports and does not require a port_scan.summary
     # section. Derive the count from the authoritative ports list when an
     # explicit summary count is absent.
     if observed_open_ports is None:
@@ -1125,18 +1136,15 @@ def build_summary(
             "highlights": build_highlights(documents),
         },
         "sources": {
-            checklist["id"]: str(checklist["relative_path"]).replace(
-                "\\",
-                "/",
-            )
-            for checklist in CHECKLISTS
+            record["id"]: record["source"]
+            for record in checklist_records
         },
         "notes": [
             "Summary is an aggregation layer; source YAML files remain authoritative.",
             "No network requests or active probes are performed by summary.py.",
             "requires_review indicates an assessment condition requiring analyst review; it is not an automatic vulnerability finding.",
             "TLS cipher coverage remains partial when enumeration_complete=false.",
-            "Certificate validation remains owned by checklist 3-010.",
+            "Certificate validation remains owned by checklist 03-010.",
         ],
         "generated_at": now_iso(),
     }
@@ -1230,11 +1238,12 @@ def cmd_show() -> int:
     print(f"FILE   : {path}")
     print()
     print(
-        yaml.safe_dump(
+        yaml.dump(
             data,
             allow_unicode=True,
             sort_keys=False,
             default_flow_style=False,
+            Dumper=SummaryDumper,
         ).rstrip()
     )
 
@@ -1350,6 +1359,35 @@ def validate_summary(data: dict[str, Any]) -> list[str]:
     if not isinstance(sources, dict):
         errors.append("Field sources tidak valid.")
 
+    expected = {item["id"]: item for item in CHECKLISTS}
+    if isinstance(modules, list):
+        records = [item for item in modules if isinstance(item, dict)]
+        module_ids = [item.get("id") for item in records]
+        if len(records) != len(modules) or len(module_ids) != len(expected) or set(module_ids) != set(expected):
+            errors.append("Checklist ID harus unik dan menggunakan format 03-XXX. Jalankan generate.")
+        if isinstance(sources, dict):
+            if set(sources) != set(expected):
+                errors.append("Sources harus menggunakan seluruh ID canonical 03-XXX.")
+            for item in records:
+                config = expected.get(item.get("id"))
+                if config and item.get("source_key") != config["source_key"]:
+                    errors.append(f"Source key tidak sesuai: {item.get('id')}")
+                if sources.get(item.get("id")) != item.get("source"):
+                    errors.append(f"Source path tidak konsisten: {item.get('id')}")
+        if isinstance(assessment, dict):
+            reviews = assessment.get("review_items")
+            if not isinstance(reviews, list) or any(not isinstance(item, dict) for item in reviews):
+                errors.append("Review items tidak valid.")
+            else:
+                review_ids = [item.get("checklist") for item in reviews]
+                flagged = {item.get("id") for item in records if item.get("requires_review") is True}
+                if set(review_ids) != flagged or len(review_ids) != len(flagged):
+                    errors.append("Review items tidak konsisten dengan modules.")
+                if assessment.get("review_count") != len(flagged) or assessment.get("requires_review") != bool(flagged):
+                    errors.append("Assessment review count tidak konsisten.")
+                if isinstance(checklists, dict) and checklists.get("with_requires_review") != len(flagged):
+                    errors.append("Checklist review count tidak konsisten.")
+
     return errors
 
 
@@ -1456,15 +1494,15 @@ Commands:
 
 Aggregation:
   03-001 TCP port scanning
-  3-002  Service enumeration
-  3-003  Unnecessary port exposure
-  3-004  Administrative service exposure
-  3-005  IPv6 exposure
-  3-006  HTTP configuration
-  3-007  HTTPS configuration
-  3-008  TLS protocol
-  3-009  TLS cipher
-  3-010  Certificate validation
+  03-002  Service enumeration
+  03-003  Unnecessary port exposure
+  03-004  Administrative service exposure
+  03-005  IPv6 exposure
+  03-006  HTTP configuration
+  03-007  HTTPS configuration
+  03-008  TLS protocol
+  03-009  TLS cipher
+  03-010  Certificate validation
 
 No network requests or active probes are performed by this module.
 """
@@ -1483,7 +1521,7 @@ def main() -> int:
         print("Phase    : 03 Infrastructure")
         print("Item     : 03-011 Infrastructure Summary")
         print("Schema   : 1.0")
-        print("Sources  : 03-001, then 3-002 through 3-010")
+        print("Sources  : 03-001 through 03-010")
         print("Boundary : aggregation only; no active probing")
         return 0
 
