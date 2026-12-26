@@ -4,7 +4,7 @@ BrebesKab-CSIRT-Tools
 Reconnaissance - API Discovery
 
 Version: 1.1.3
-Checklist: 2-007 - API discovery
+Checklist: 02-009 - API discovery
 
 API discovery is evidence-driven. Existing endpoints from endpoint.yaml are
 classified using observable metadata/path evidence, then only endpoints that
@@ -63,7 +63,7 @@ except ImportError:
 
 SCRIPT_VERSION = "1.1.3"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "2-007"
+CHECKLIST_ID = "02-009"
 CHECKLIST_NAME = "API discovery"
 REQUEST_TIMEOUT = 10
 MAX_RESPONSE_BYTES = 1_000_000
@@ -705,7 +705,7 @@ def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True, *, loc
     api["updated_at"] = now_iso()
     _save_yaml(api_file(), data)
 
-    print("[INFO] Menjalankan 2-007: API discovery")
+    print("[INFO] Menjalankan 02-009: API discovery")
     print(f"[INFO] Target              : {base_url}")
     print(f"[INFO] Endpoints analyzed  : {api.get('endpoint_source_count', 0)}")
     print(f"[INFO] Same-host           : {len(analysis)}")

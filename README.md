@@ -222,17 +222,19 @@ Lihat bantuan CLI masing-masing modul sebelum menjalankan subcommand. Command da
 
 Direktori `scripts/reconnaissance/` saat ini berisi modul:
 
-- `target.py` — pengelolaan identitas target dan metadata URL;
-- `dns.py` — kegiatan terkait DNS/domain;
-- `network.py` — pemeriksaan terkait IP/network;
-- `technology.py` — identifikasi teknologi;
-- `http.py` — pemeriksaan HTTP/HTTPS;
-- `endpoint.py` — penemuan endpoint;
-- `subdomain.py` — kegiatan terkait subdomain;
-- `directory.py` — directory discovery;
-- `api.py` — reconnaissance API;
-- `attack.py` — fungsi terkait aktivitas/permukaan pengujian;
-- `summary.py` — ringkasan reconnaissance.
+| ID | Modul | Pemeriksaan |
+|---|---|---|
+| `02-001` | `target.py` | Identitas target |
+| `02-002` | `dns.py` | DNS dan domain |
+| `02-003` | `network.py` | IP dan jaringan |
+| `02-004` | `technology.py` | Identifikasi teknologi |
+| `02-005` | `http.py` | HTTP dan HTTPS |
+| `02-006` | `endpoint.py` | Endpoint Discovery |
+| `02-007` | `subdomain.py` | Subdomain |
+| `02-008` | `directory.py` | Directory Discovery |
+| `02-009` | `api.py` | API Discovery |
+| `02-010` | `attack.py` | Attack Surface Mapping |
+| `02-011` | `summary.py` | Ringkasan Reconnaissance |
 
 Keberadaan file tidak dengan sendirinya membuktikan bahwa setiap fungsi atau command sudah lengkap. Periksa bantuan CLI dan implementasi versi yang sedang digunakan:
 

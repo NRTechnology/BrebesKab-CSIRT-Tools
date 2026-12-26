@@ -4,7 +4,7 @@ BrebesKab-CSIRT-Tools
 Reconnaissance - Subdomain Discovery
 
 Checklist:
-    2-004 Subdomain discovery
+    02-007 Subdomain discovery
 
 Version:
     1.3.0
@@ -87,7 +87,7 @@ except ImportError:
 
 SCRIPT_VERSION = "1.3.2"
 SCHEMA_VERSION = "1.3.1"
-CHECKLIST_ID = "2-004"
+CHECKLIST_ID = "02-007"
 CHECKLIST_NAME = "Subdomain discovery"
 
 DISCOVERY_STATUS_NOT_STARTED = "not-started"
@@ -1150,7 +1150,7 @@ def discover(
 
     if overall_status == DISCOVERY_STATUS_COMPLETED:
         record(
-            "2-004",
+            "02-007",
             (
                 f"Subdomain discovery completed: {domain}; "
                 f"candidates={summary['candidates_total']}, "
@@ -1165,7 +1165,7 @@ def discover(
 
     if overall_status == DISCOVERY_STATUS_PARTIAL:
         record(
-            "2-004",
+            "02-007",
             (
                 f"Subdomain discovery partial: {domain}; "
                 f"candidates={summary['candidates_total']}, "
@@ -1183,7 +1183,7 @@ def discover(
 
     if overall_status == DISCOVERY_STATUS_FAILED:
         record(
-            "2-004",
+            "02-007",
             f"Subdomain discovery failed: {domain}",
             "failed",
         )
@@ -1195,7 +1195,7 @@ def discover(
         return 1
 
     record(
-        "2-004",
+        "02-007",
         f"Subdomain discovery not completed: {domain}",
         "in-progress",
     )
@@ -1428,13 +1428,13 @@ def verify() -> int:
             )
 
         record(
-            "2-004",
+            "02-007",
             "Subdomain discovery artifact verified; discovery remains partial",
             "in-progress",
         )
     else:
         record(
-            "2-004",
+            "02-007",
             "Subdomain discovery verified",
             "completed",
         )
@@ -1483,7 +1483,7 @@ def record_owner_review(certificate: Path, owner_reference: str) -> int:
         return 0
     activity = record_activity(
         phase="02-reconnaissance",
-        item="02-004",
+        item=CHECKLIST_ID,
         action="Peninjauan SAN lokal dan konfirmasi inventaris pemilik tercatat",
         status="completed",
     )

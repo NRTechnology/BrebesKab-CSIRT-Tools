@@ -6,7 +6,7 @@ Reconnaissance - Directory Enumeration & Adaptive Scoring Engine
 Version: 2.1.6
 
 Checklist mapping:
-    02-006 - Directory discovery
+    02-008 - Directory discovery
 
 Purpose:
     Perform authorized directory/path enumeration with ffuf and Gobuster,
@@ -89,7 +89,7 @@ except ImportError:
 
 SCRIPT_VERSION = "2.1.7"
 SCHEMA_VERSION = "2.0"
-CHECKLIST_ID = "2-006"
+CHECKLIST_ID = "02-008"
 CHECKLIST_NAME = "Directory discovery"
 
 DEFAULT_RATE = 10
@@ -5064,7 +5064,7 @@ def verify() -> int:
 
     if directory.get(
         "checklist_id"
-    ) != CHECKLIST_ID:
+    ) not in {CHECKLIST_ID, "2-006"}:
         errors.append(
             "Checklist ID tidak sesuai."
         )

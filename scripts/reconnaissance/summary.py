@@ -71,8 +71,8 @@ RECON_DOCUMENTS = {
     "network": ("network", "network.yaml"),
     "technology": ("technology", "technology.yaml"),
     "http": ("http", "http.yaml"),
-    "subdomain": ("subdomain", "subdomain.yaml"),
     "endpoint": ("endpoint", "endpoint.yaml"),
+    "subdomain": ("subdomain", "subdomain.yaml"),
     "directory": ("directory", "directory.yaml"),
     "api": ("api", "api.yaml"),
     "attack": ("attack", "attack.yaml"),
@@ -734,7 +734,7 @@ def build_observations(
             summary,
             "OBS-002",
             "Web server information exposed",
-            "2-003 Technology fingerprinting",
+            "02-004 Technology fingerprinting",
             f"Server header observed: {server}",
         )
 
@@ -743,7 +743,7 @@ def build_observations(
             summary,
             "OBS-003",
             "Runtime information exposed",
-            "2-003 Technology fingerprinting",
+            "02-004 Technology fingerprinting",
             f"X-Powered-By observed: {powered_by}",
         )
 
@@ -761,7 +761,7 @@ def build_observations(
                     summary,
                     "OBS-004",
                     "CodeIgniter indicated by reconnaissance",
-                    "2-003 Technology fingerprinting",
+                    "02-004 Technology fingerprinting",
                     detail or "CodeIgniter indication observed.",
                 )
 
@@ -781,7 +781,7 @@ def build_observations(
                 summary,
                 "OBS-005",
                 "Chat-related application endpoints discovered",
-                "2-005 Endpoint discovery",
+                "02-006 Endpoint discovery",
                 f"{len(chat_paths)} same-host chat endpoint(s) discovered.",
             )
 
@@ -847,7 +847,7 @@ def cmd_generate() -> int:
 
     record_activity(
         phase="02-reconnaissance",
-        item="recon-summary",
+        item="02-011",
         action="Reconnaissance summary generated",
         status="completed",
     )
@@ -977,7 +977,7 @@ def cmd_verify() -> int:
 
     record_activity(
         phase="02-reconnaissance",
-        item="recon-summary",
+        item="02-011",
         action="Reconnaissance summary verified",
         status="completed",
     )

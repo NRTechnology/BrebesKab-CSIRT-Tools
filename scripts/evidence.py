@@ -82,6 +82,18 @@ RECONNAISSANCE_SOURCES = {
     "02-reconnaissance/technology/technology.yaml": ("technology", "02-004"),
     "02-reconnaissance/http/http.yaml": ("http", "02-005"),
     "02-reconnaissance/endpoint/endpoint.yaml": ("endpoint", "02-006"),
+    "02-reconnaissance/subdomain/subdomain.yaml": ("subdomain", "02-007"),
+    "02-reconnaissance/directory/directory.yaml": ("directory", "02-008"),
+    "02-reconnaissance/api/api.yaml": ("api", "02-009"),
+    "02-reconnaissance/attack/attack.yaml": ("attack", "02-010"),
+}
+
+LEGACY_RECON_IDS = {
+    "2-004": "02-007",
+    "2-006": "02-008",
+    "2-007": "02-009",
+    "2-008": "02-010",
+    "recon-summary": "02-011",
 }
 
 TEXT_EXTENSIONS = {
@@ -586,6 +598,12 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                 record["format"] = parser
                 record["structured"] = True
                 summary = extract_summary(redacted)
+                summary["checklist_ids"] = sorted({
+                    LEGACY_RECON_IDS.get(item, item) for item in summary["checklist_ids"]
+                })
+                if rel == "02-reconnaissance/summary/summary.yaml" and isinstance(redacted, dict):
+                    summary["checklist_ids"] = ["02-011"]
+                    summary["status"] = redacted.get("status")
                 if rel == "01-preparation/roe/roe.yaml":
                     # RoE rules reference permitted work, not recorded results.
                     summary["checklist_ids"] = []
@@ -1334,9 +1352,10 @@ def build_traceability(
     sources = {record["path"]: record for record in records}
     activities = defaultdict(list)
     for entry in timeline:
-        # Some legacy modules omit the leading zero in the activity item.
-        phase, separator, item = entry.item.partition("-")
-        identifier = f"{int(phase):02d}-{item}" if separator and phase.isdigit() else entry.item
+        identifier = LEGACY_RECON_IDS.get(entry.item, entry.item)
+        if entry.phase == "02-reconnaissance" and entry.item == "02-004":
+            if entry.action.startswith("Peninjauan SAN lokal"):
+                identifier = "02-007"
         activities[(entry.phase, identifier)].append(entry)
 
     preparation = {}
@@ -1362,21 +1381,6 @@ def build_traceability(
             if directory.startswith(directory_prefix) and checklist_id == identifier
             for entry in entries
         ]
-        # These two legacy checklist IDs share a normalized activity item.
-        # Link recorded observations using their explicit activity ID.
-        if item in {"2-004", "02-004"}:
-            known_ids = {entry.activity_id for entry in timeline}
-            record["activity_ids"] = [
-                result["activity_id"]
-                for result in record["assessment_results"]
-                if isinstance(result, dict) and result.get("activity_id") in known_ids
-            ]
-            if item == "02-004":
-                record["activity_ids"].extend(
-                    entry.activity_id
-                    for entry in activities[("02-reconnaissance", "02-004")]
-                    if entry.action.startswith("Technology identification ")
-                )
 
     return {
         "schema": "brebeskab-csirt-evidence-traceability/v1",

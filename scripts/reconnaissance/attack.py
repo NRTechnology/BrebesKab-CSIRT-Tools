@@ -4,7 +4,7 @@ BrebesKab-CSIRT-Tools
 Reconnaissance - Attack Surface Mapping
 
 Version: 1.0.0
-Checklist: 2-008 - Attack surface mapping
+Checklist: 02-010 - Attack surface mapping
 
 Attack Surface Mapping aggregates completed reconnaissance results into a
 single evidence-based attack surface view.
@@ -66,7 +66,7 @@ except ImportError:
 
 SCRIPT_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "2-008"
+CHECKLIST_ID = "02-010"
 CHECKLIST_NAME = "Attack surface mapping"
 
 RECON_DIR_NAME = "02-reconnaissance"
