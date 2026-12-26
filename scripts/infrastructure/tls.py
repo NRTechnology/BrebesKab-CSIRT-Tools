@@ -3,7 +3,7 @@
 BrebesKab-CSIRT-Tools
 Infrastructure - TLS Protocol & Cipher Assessment
 
-Version: 1.0.5
+Version: 1.0.6
 Schema: 1.2
 
 Checklist mapping:
@@ -95,7 +95,7 @@ except ImportError:
 # Constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "1.0.5"
+SCRIPT_VERSION = "1.0.6"
 SCHEMA_VERSION = "1.2"
 
 CHECKLIST_PROTOCOL = "3-008"
@@ -1044,35 +1044,26 @@ def collect_cipher_tables(protocol_table: ET.Element, protocol: str) -> list[dic
             "classification": classify_cipher(name, protocol, strength_bits),
         }
 
-    for table in protocol_table.iter("table"):
-        key = str(table.get("key", "")).strip()
-        if not key or key.lower() in GENERIC_CIPHER_TABLE_KEYS:
-            continue
-        if looks_like_protocol(key):
-            continue
-        if not CIPHER_NAME_PATTERN.match(key):
-            continue
-
-        strength_raw = (
-            direct_or_nested_elem(table, "strength_bits")
-            or direct_or_nested_elem(table, "strength")
-        )
-        add_cipher(
-            key,
-            parse_int(str(strength_raw)),
-            direct_or_nested_elem(table, "kex"),
-            direct_or_nested_elem(table, "authentication"),
-            direct_or_nested_elem(table, "mac"),
-        )
-
-    # Fallback/alternate representation: <elem key="cipher">NAME</elem>.
-    for elem in protocol_table.iter("elem"):
-        key = str(elem.get("key", "")).strip().lower()
-        if key != "cipher":
-            continue
-        value = (elem.text or "").strip()
-        if value:
-            add_cipher(value)
+    # NSE 7.80 uses anonymous tables containing elem key="name".
+    # Restrict parsing to cipher containers, not compressor/warning metadata.
+    containers = [t for t in protocol_table.iter("table")
+                  if t.get("key", "").lower() == "ciphers"]
+    for container in containers or [protocol_table]:
+        for table in container.iter("table"):
+            fields = {e.get("key", "").lower(): (e.text or "").strip()
+                      for e in table.findall("elem")}
+            name = fields.get("name") or fields.get("cipher") or table.get("key", "")
+            if not name or not name.upper().startswith(("TLS_", "SSL_")):
+                continue
+            add_cipher(name, parse_int(fields.get("strength_bits", "")),
+                       fields.get("kex", ""), fields.get("authentication", ""),
+                       fields.get("mac", ""))
+            if name in found:
+                found[name]["nmap_grade"] = fields.get("strength", "")
+                found[name]["kex_info"] = fields.get("kex_info", "")
+        for elem in container.iter("elem"):
+            if elem.get("key", "").lower() == "cipher":
+                add_cipher((elem.text or "").strip())
 
     return list(found.values())
 
@@ -1132,6 +1123,16 @@ def parse_nmap_xml(xml_text: str) -> dict[str, Any]:
         "ciphers": ciphers,
         "sslv3_observed": sslv3_observed,
         "script_count": len(scripts),
+        "protocol_metadata": {
+            name: {
+                "cipher_preference": direct_or_nested_elem(table, "cipher preference"),
+                "least_strength": direct_or_nested_elem(table, "least strength"),
+                "compressors": [(e.text or "").strip()
+                                for c in table.findall("table")
+                                if c.get("key") == "compressors"
+                                for e in c.findall("elem")],
+            } for name, table in protocol_tables.items()
+        },
     }
 
 
@@ -1398,6 +1399,19 @@ def classify_cipher(name: str, protocol: str, strength_bits: int | None) -> str:
     return "unknown"
 
 
+CIPHER_ALIASES = {
+    "ECDHE-ECDSA-AES128-GCM-SHA256": "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384": "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "ECDHE-ECDSA-CHACHA20-POLY1305": "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "ECDHE-RSA-AES128-GCM-SHA256": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "ECDHE-RSA-AES256-GCM-SHA384": "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "ECDHE-RSA-CHACHA20-POLY1305": "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+}
+
+def canonical_cipher_name(name: str) -> str:
+    return CIPHER_ALIASES.get(name.upper(), name.upper())
+
+
 def merge_cipher_evidence(
     nmap_ciphers: list[dict[str, Any]],
     openssl_protocols: list[dict[str, Any]],
@@ -1415,12 +1429,17 @@ def merge_cipher_evidence(
         name = str(raw.get("name", "")).strip()
         if not protocol or not name:
             continue
+        original_name = name
+        name = canonical_cipher_name(name)
         key = (protocol, name)
         existing = merged.get(key)
         record = {
             "protocol": protocol,
             "name": name,
             "strength_bits": raw.get("strength_bits"),
+            "nmap_grade": raw.get("nmap_grade", ""),
+            "kex_info": raw.get("kex_info", ""),
+            "original_names": {"nmap": original_name},
             "kex": raw.get("kex", ""),
             "authentication": raw.get("authentication", ""),
             "mac": raw.get("mac", ""),
@@ -1447,6 +1466,8 @@ def merge_cipher_evidence(
         name = str(raw.get("negotiated_cipher") or "").strip()
         if not protocol or not name:
             continue
+        original_name = name
+        name = canonical_cipher_name(name)
         key = (protocol, name)
         existing = merged.get(key)
         classification = classify_cipher(name, protocol, None)
@@ -1454,6 +1475,7 @@ def merge_cipher_evidence(
             sources = sorted(set(existing.get("sources", [])) | {"openssl"})
             existing["sources"] = sources
             existing["source"] = "+".join(sources)
+            existing["original_names"]["openssl"] = original_name
             existing["observation"] = "enumerated-and-negotiated"
             existing["enumeration"] = "nmap-enumerated-and-openssl-negotiated"
             if existing.get("classification") == "unknown" and classification != "unknown":
@@ -1463,6 +1485,7 @@ def merge_cipher_evidence(
                 "protocol": protocol,
                 "name": name,
                 "strength_bits": None,
+                "original_names": {"openssl": original_name},
                 "kex": "",
                 "authentication": "",
                 "mac": "",
@@ -1676,6 +1699,7 @@ def build_document(
     }
     tls["protocols"] = normalized_protocols
     tls["ciphers"] = normalized_ciphers
+    tls["nmap_protocol_metadata"] = parsed["protocol_metadata"]
     tls["assessment"] = {
         "protocol": protocol_assessment,
         "cipher": cipher_assessment,
