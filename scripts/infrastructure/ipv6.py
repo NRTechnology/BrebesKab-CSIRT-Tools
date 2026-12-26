@@ -1255,7 +1255,9 @@ def cmd_verify() -> int:
 def cmd_status() -> int:
     path = ipv6_file()
     if not path.exists():
-        print("[INFO] IPv6 Exposure belum ada.")
+        print(f"[INFO] IPv6 Exposure belum diinisialisasi: {path}")
+        print("Jalankan terlebih dahulu:")
+        print("  python scripts/infrastructure/ipv6.py init")
         return 0
 
     data = load_yaml(path, "ipv6.yaml")
@@ -1345,6 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure IPv6 Exposure - checklist 3-005",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -1365,7 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "init":

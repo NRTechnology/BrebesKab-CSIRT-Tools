@@ -1121,7 +1121,9 @@ def cmd_verify() -> int:
 def cmd_status() -> int:
     path = https_file()
     if not path.exists():
-        print("[INFO] HTTPS Configuration belum ada.")
+        print(f"[INFO] HTTPS Configuration belum diinisialisasi: {path}")
+        print("Jalankan terlebih dahulu:")
+        print("  python scripts/infrastructure/https.py init")
         return 0
 
     data = load_yaml(path, "https.yaml")
@@ -1210,6 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure HTTPS Configuration - checklist 3-007",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -1230,7 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "init":

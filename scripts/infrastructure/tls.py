@@ -1683,9 +1683,34 @@ def build_document(
 def cmd_init() -> int:
     network_data = load_network()
     scope_data = load_scope()
-    target, authorized = require_authorized_https_target(network_data, scope_data)
+    target = target_metadata(network_data)
+    authorized = authorized_ports(scope_data)
+    if TARGET_PORT not in authorized:
+        raise TLSError("Port 443 tidak tercantum pada active in-scope ports.")
+
+    inventory_path = Path("03-infrastructure/portscan/portscan.yaml")
+    inventory = load_yaml(project_root() / inventory_path, "portscan.yaml")
+    require_project_id(inventory, "portscan.yaml")
+    scan = nested_payload(inventory, "port_scan")
+    if inventory.get("checklist_id") != "03-001" or scan.get("status") != "completed":
+        raise TLSError("Evidence portscan.yaml harus memuat 03-001 berstatus completed.")
+    if scan.get("hostname") != target["hostname"] or (
+        scan.get("target_ip") and scan["target_ip"] not in target["ipv4"]
+    ):
+        raise TLSError("Target portscan.yaml tidak sesuai dengan network.yaml.")
+    ports = scan.get("ports")
+    if not isinstance(ports, list) or not any(
+        isinstance(port, dict)
+        and port.get("port") == TARGET_PORT
+        and port.get("protocol") == "tcp"
+        and port.get("state") == "open"
+        for port in ports
+    ):
+        raise TLSError("Port TCP 443 belum tercatat open pada portscan.yaml.")
 
     document = empty_document(network_data, authorized)
+    document["tls"]["source_portscan"] = inventory_path.as_posix()
+    document["tls"]["source_portscan_activity_id"] = inventory.get("activity_id")
     save_yaml(tls_file(), document)
     record("TLS protocol/cipher initialized", "in-progress")
 
@@ -2010,7 +2035,9 @@ def cmd_verify() -> int:
 def cmd_status() -> int:
     path = tls_file()
     if not path.exists():
-        print("[INFO] TLS assessment belum ada.")
+        print(f"[INFO] TLS assessment belum diinisialisasi: {path}")
+        print("Jalankan terlebih dahulu:")
+        print("  python scripts/infrastructure/tls.py init")
         return 0
 
     data = load_yaml(path, "tls.yaml")
@@ -2112,6 +2139,7 @@ def main(argv: list[str] | None = None) -> int:
         add_help=False,
         description="Infrastructure TLS Protocol & Cipher - checklists 3-008 and 3-009",
     )
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -2132,7 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "init":
