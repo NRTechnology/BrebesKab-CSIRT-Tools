@@ -3,7 +3,7 @@
 BrebesKab-CSIRT-Tools
 Infrastructure - TLS Protocol & Cipher Assessment
 
-Version: 1.0.3
+Version: 1.0.5
 Schema: 1.2
 
 Checklist mapping:
@@ -40,6 +40,7 @@ Commands:
     status
     remove
     version
+    help (-h, --help)
 
 Storage:
     projects/<PROJECT-ID>/03-infrastructure/tls/tls.yaml
@@ -90,19 +91,11 @@ try:
 except ImportError:
     record_activity = None
 
-try:
-    from context import require_active_project
-except ImportError as exc:
-    raise RuntimeError(
-        "Tidak dapat mengimpor context.py. Jalankan script dari repository "
-        "BrebesKab-CSIRT-Tools."
-    ) from exc
-
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "1.0.3"
+SCRIPT_VERSION = "1.0.5"
 SCHEMA_VERSION = "1.2"
 
 CHECKLIST_PROTOCOL = "3-008"
@@ -118,6 +111,7 @@ SCOPE_DIR = "scope"
 SCOPE_FILE = "scope.yaml"
 NETWORK_DIR = "network"
 NETWORK_FILE = "network.yaml"
+PORTSCAN_PATH = Path("03-infrastructure/portscan/portscan.yaml")
 
 TLS_DIR = "tls"
 TLS_FILE = "tls.yaml"
@@ -209,6 +203,13 @@ def now_iso() -> str:
 
 
 def project_context():
+    try:
+        from context import require_active_project
+    except ImportError as exc:
+        raise TLSError(
+            "Tidak dapat mengimpor context.py. Jalankan script dari repository "
+            "BrebesKab-CSIRT-Tools."
+        ) from exc
     return require_active_project()
 
 
@@ -401,8 +402,6 @@ def load_network() -> dict[str, Any]:
             "Reconnaissance network belum completed. "
             "Jalankan network.py verify terlebih dahulu."
         )
-    if not isinstance(network.get("ports"), list):
-        raise TLSError("Field network.ports pada network.yaml harus berupa list.")
 
     return data
 
@@ -449,27 +448,50 @@ def target_metadata(network_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def load_portscan(target: dict[str, Any]) -> dict[str, Any]:
+    inventory = load_yaml(project_root() / PORTSCAN_PATH, "portscan.yaml")
+    require_project_id(inventory, "portscan.yaml")
+    scan = nested_payload(inventory, "port_scan")
+    if inventory.get("checklist_id") != "03-001" or scan.get("status") != "completed":
+        raise TLSError("Evidence portscan.yaml harus memuat 03-001 berstatus completed.")
+    if scan.get("hostname") != target["hostname"] or (
+        scan.get("target_ip") and scan["target_ip"] not in target["ipv4"]
+    ):
+        raise TLSError("Target portscan.yaml tidak sesuai dengan network.yaml.")
+    ports = scan.get("ports")
+    if not isinstance(ports, list) or not any(
+        isinstance(port, dict)
+        and port.get("port") == TARGET_PORT
+        and port.get("protocol") == "tcp"
+        and port.get("state") == "open"
+        for port in ports
+    ):
+        raise TLSError("Port TCP 443 belum tercatat open pada portscan.yaml.")
+
+    return inventory
+
+
+def portscan_open_ports(inventory: dict[str, Any]) -> set[int]:
+    return network_open_ports({"network": nested_payload(inventory, "port_scan")})
+
+
 def require_authorized_https_target(
     network_data: dict[str, Any],
     scope_data: dict[str, Any],
-) -> tuple[dict[str, Any], set[int]]:
+) -> tuple[dict[str, Any], set[int], dict[str, Any]]:
     target = target_metadata(network_data)
     authorized = authorized_ports(scope_data)
-    observed_open = network_open_ports(network_data)
-
     if TARGET_PORT not in authorized:
-        raise TLSError(
-            "Port 443 tidak tercantum pada active in-scope ports. "
-            "TLS probe diblokir oleh scope."
-        )
+        raise TLSError("Port 443 tidak tercantum pada active in-scope ports.")
+    inventory = load_portscan(target)
+    return target, authorized, inventory
 
-    if TARGET_PORT not in observed_open:
-        raise TLSError(
-            "Port 443 tidak tercatat open pada network.yaml. "
-            "TLS probe tidak diizinkan tanpa baseline network yang sesuai."
-        )
 
-    return target, authorized
+def attach_portscan(document: dict[str, Any], inventory: dict[str, Any]) -> None:
+    tls = document["tls"]
+    tls["source_portscan"] = PORTSCAN_PATH.as_posix()
+    tls["source_portscan_activity_id"] = inventory.get("activity_id")
+    tls["network_observed_open_ports"] = sorted(portscan_open_ports(inventory))
 
 
 def empty_document(
@@ -504,7 +526,7 @@ def empty_document(
             "target_scheme": "https",
             "scope_reference": target["scope_reference"],
             "scope_authorized_ports": sorted(scope_ports),
-            "network_observed_open_ports": sorted(network_open_ports(network_data)),
+            "network_observed_open_ports": [],
             "method": "Nmap ssl-enum-ciphers primary; OpenSSL s_client optional corroboration and negotiated-cipher observation",
             "toolchain": {
                 "nmap": {
@@ -1683,34 +1705,10 @@ def build_document(
 def cmd_init() -> int:
     network_data = load_network()
     scope_data = load_scope()
-    target = target_metadata(network_data)
-    authorized = authorized_ports(scope_data)
-    if TARGET_PORT not in authorized:
-        raise TLSError("Port 443 tidak tercantum pada active in-scope ports.")
-
-    inventory_path = Path("03-infrastructure/portscan/portscan.yaml")
-    inventory = load_yaml(project_root() / inventory_path, "portscan.yaml")
-    require_project_id(inventory, "portscan.yaml")
-    scan = nested_payload(inventory, "port_scan")
-    if inventory.get("checklist_id") != "03-001" or scan.get("status") != "completed":
-        raise TLSError("Evidence portscan.yaml harus memuat 03-001 berstatus completed.")
-    if scan.get("hostname") != target["hostname"] or (
-        scan.get("target_ip") and scan["target_ip"] not in target["ipv4"]
-    ):
-        raise TLSError("Target portscan.yaml tidak sesuai dengan network.yaml.")
-    ports = scan.get("ports")
-    if not isinstance(ports, list) or not any(
-        isinstance(port, dict)
-        and port.get("port") == TARGET_PORT
-        and port.get("protocol") == "tcp"
-        and port.get("state") == "open"
-        for port in ports
-    ):
-        raise TLSError("Port TCP 443 belum tercatat open pada portscan.yaml.")
+    target, authorized, inventory = require_authorized_https_target(network_data, scope_data)
 
     document = empty_document(network_data, authorized)
-    document["tls"]["source_portscan"] = inventory_path.as_posix()
-    document["tls"]["source_portscan_activity_id"] = inventory.get("activity_id")
+    attach_portscan(document, inventory)
     save_yaml(tls_file(), document)
     record("TLS protocol/cipher initialized", "in-progress")
 
@@ -1726,7 +1724,7 @@ def cmd_init() -> int:
 def cmd_analyze() -> int:
     network_data = load_network()
     scope_data = load_scope()
-    target, authorized = require_authorized_https_target(network_data, scope_data)
+    target, authorized, inventory = require_authorized_https_target(network_data, scope_data)
 
     print(f"[INFO] TLS probe target: {target['hostname']}:{TARGET_PORT}")
     print("[INFO] Primary tool: Nmap NSE ssl-enum-ciphers")
@@ -1749,6 +1747,7 @@ def cmd_analyze() -> int:
         openssl_result,
     )
 
+    attach_portscan(document, inventory)
     save_json(
         openssl_evidence_file(),
         openssl_result,
@@ -2095,7 +2094,8 @@ def cmd_version() -> int:
     print(f"Schema   : {SCHEMA_VERSION}")
     print("Primary  : Nmap NSE ssl-enum-ciphers")
     print("Optional : OpenSSL s_client corroboration")
-    print("Baseline : 02-reconnaissance/network/network.yaml")
+    print("Target   : 02-reconnaissance/network/network.yaml")
+    print(f"Baseline : {PORTSCAN_PATH.as_posix()}")
     print("Scope    : 01-preparation/scope/scope.yaml")
     print("Rule     : protocol status is normalized from Nmap + optional OpenSSL; accepted TLS 1.0/1.1 = REVIEW")
     print("Cipher   : Nmap enumeration + OpenSSL negotiated observations; full cipher enumeration is NOT claimed")
@@ -2103,65 +2103,52 @@ def cmd_version() -> int:
     return 0
 
 
-def print_help() -> None:
-    print(
-        "BrebesKab-CSIRT-Tools - Infrastructure TLS Protocol & Cipher\n"
-        "\n"
-        "Checklist:\n"
-        "  3-008 TLS protocol\n"
-        "  3-009 TLS cipher\n"
-        "\n"
-        "Usage:\n"
-        "  python scripts/infrastructure/tls.py init\n"
-        "  python scripts/infrastructure/tls.py analyze\n"
-        "  python scripts/infrastructure/tls.py list\n"
-        "  python scripts/infrastructure/tls.py show\n"
-        "  python scripts/infrastructure/tls.py verify\n"
-        "  python scripts/infrastructure/tls.py status\n"
-        "  python scripts/infrastructure/tls.py remove\n"
-        "  python scripts/infrastructure/tls.py version\n"
-        "\n"
-        "Design:\n"
-        "  - Reuses completed network.yaml and scope.yaml.\n"
-        "  - Requires TCP/443 to be observed open and explicitly in scope.\n"
-        "  - Uses Nmap ssl-enum-ciphers as the primary evidence source.\n"
-        "  - Keeps raw Nmap XML and stderr as evidence.\n"
-        "  - Optional OpenSSL corroboration is used when available.\n"
-        "  - OpenSSL negotiated ciphers are observations from one handshake, not complete enumeration.\n"
-        "  - Not-observed is not reported as cryptographic rejection.\n"
-        "  - Certificate validation is deferred to checklist 3-010.\n"
-        "  - No authentication testing, brute force, exploitation, or destructive methods.\n"
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tls.py",
+        description=("BrebesKab-CSIRT-Tools - Infrastructure TLS Protocol & Cipher "
+                     "(checklists 3-008 and 3-009)"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  python scripts/infrastructure/tls.py --help
+  python scripts/infrastructure/tls.py init
+  python scripts/infrastructure/tls.py analyze
+  python scripts/infrastructure/tls.py verify
+
+Requirements:
+  Completed network and portscan (03-001) baselines; active scope authorization for TCP/443.
+  Nmap is the primary evidence source; OpenSSL is optional.
+  Certificate validation belongs to checklist 3-010.
+""",
     )
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    descriptions = {
+        "init": "Initialize TLS assessment using existing baseline evidence.",
+        "analyze": "Perform TLS protocol and cipher assessment.",
+        "list": "Display a summary of TLS assessment results.",
+        "show": "Display the complete TLS YAML document.",
+        "verify": "Validate TLS assessment and evidence.",
+        "status": "Display current TLS assessment status.",
+        "remove": "Remove TLS assessment data after confirmation.",
+        "version": "Display module version and schema information.",
+        "help": "Display this help menu.",
+    }
+    for name, description in descriptions.items():
+        commands.add_parser(name, help=description, description=description)
+    return parser
+
+
+def print_help() -> None:
+    build_parser().print_help()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        add_help=False,
-        description="Infrastructure TLS Protocol & Cipher - checklists 3-008 and 3-009",
-    )
-    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
-    parser.add_argument(
-        "command",
-        nargs="?",
-        default="help",
-        choices=(
-            "init",
-            "analyze",
-            "list",
-            "show",
-            "verify",
-            "status",
-            "remove",
-            "version",
-            "help",
-        ),
-    )
-
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
-        if args.show_help or args.command == "help":
-            print_help()
+        if args.command in (None, "help"):
+            parser.print_help()
             return 0
         if args.command == "init":
             return cmd_init()
