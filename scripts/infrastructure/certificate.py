@@ -3,7 +3,7 @@
 BrebesKab-CSIRT-Tools
 Infrastructure - Certificate Validation Assessment
 
-Version: 1.0.2
+Version: 1.0.4
 Schema: 1.2
 
 Checklist mapping:
@@ -15,7 +15,7 @@ Purpose:
     validation while preserving the presented certificate chain as evidence.
 
 Design principles:
-    - Reuse completed reconnaissance/network evidence and active scope.
+    - Reuse completed reconnaissance/network, portscan evidence and active scope.
     - Require TCP/443 to be both observed open and explicitly authorized.
     - Do not repeat TCP scanning, service enumeration, TLS protocol or cipher
       enumeration.
@@ -114,7 +114,7 @@ except ImportError as exc:
 # Constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "1.0.2"
+SCRIPT_VERSION = "1.0.4"
 SCHEMA_VERSION = "1.2"
 
 CHECKLIST_ID = "3-010"
@@ -127,6 +127,7 @@ SCOPE_DIR = "scope"
 SCOPE_FILE = "scope.yaml"
 NETWORK_DIR = "network"
 NETWORK_FILE = "network.yaml"
+PORTSCAN_PATH = Path("03-infrastructure/portscan/portscan.yaml")
 CERTIFICATE_DIR = "certificate"
 CERTIFICATE_FILE = "certificate.yaml"
 EVIDENCE_DIR = "evidence"
@@ -379,8 +380,6 @@ def load_network() -> dict[str, Any]:
             "Reconnaissance network belum completed. "
             "Jalankan network.py verify terlebih dahulu."
         )
-    if not isinstance(network.get("ports"), list):
-        raise CertificateError("Field network.ports pada network.yaml harus list.")
     return data
 
 
@@ -418,24 +417,50 @@ def target_metadata(network_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def load_portscan(target: dict[str, Any]) -> dict[str, Any]:
+    inventory = load_yaml(project_root() / PORTSCAN_PATH, "portscan.yaml")
+    require_project_id(inventory, "portscan.yaml")
+    scan = nested_payload(inventory, "port_scan")
+    if inventory.get("checklist_id") != "03-001" or scan.get("status") != "completed":
+        raise CertificateError("Evidence portscan.yaml harus memuat 03-001 berstatus completed.")
+    if scan.get("hostname") != target["hostname"] or (
+        scan.get("target_ip") and scan["target_ip"] not in target["ipv4"]
+    ):
+        raise CertificateError("Target portscan.yaml tidak sesuai dengan network.yaml.")
+    ports = scan.get("ports")
+    if not isinstance(ports, list) or not any(
+        isinstance(port, dict)
+        and port.get("port") == TARGET_PORT
+        and port.get("protocol") == "tcp"
+        and port.get("state") == "open"
+        for port in ports
+    ):
+        raise CertificateError("Port TCP 443 belum tercatat open pada portscan.yaml.")
+
+    return inventory
+
+
+def portscan_open_ports(inventory: dict[str, Any]) -> set[int]:
+    return network_open_ports({"network": nested_payload(inventory, "port_scan")})
+
+
 def require_authorized_target(
-    network_data: dict[str, Any], scope_data: dict[str, Any]
-) -> tuple[dict[str, Any], set[int]]:
+    network_data: dict[str, Any],
+    scope_data: dict[str, Any],
+) -> tuple[dict[str, Any], set[int], dict[str, Any]]:
     target = target_metadata(network_data)
     authorized = authorized_ports(scope_data)
-    observed_open = network_open_ports(network_data)
-
     if TARGET_PORT not in authorized:
-        raise CertificateError(
-            "Port 443 tidak tercantum pada active in-scope ports. "
-            "Certificate probe diblokir oleh scope."
-        )
-    if TARGET_PORT not in observed_open:
-        raise CertificateError(
-            "Port 443 tidak tercatat open pada network.yaml. "
-            "Certificate probe tidak diizinkan tanpa baseline network."
-        )
-    return target, authorized
+        raise CertificateError("Port 443 tidak tercantum pada active in-scope ports.")
+    inventory = load_portscan(target)
+    return target, authorized, inventory
+
+
+def attach_portscan(document: dict[str, Any], inventory: dict[str, Any]) -> None:
+    tls = document["certificate"]
+    tls["source_portscan"] = PORTSCAN_PATH.as_posix()
+    tls["source_portscan_activity_id"] = inventory.get("activity_id")
+    tls["network_observed_open_ports"] = sorted(portscan_open_ports(inventory))
 
 
 def find_executable(*names: str) -> str:
@@ -1065,7 +1090,7 @@ def empty_document(network_data: dict[str, Any], scope_ports: set[int]) -> dict[
             "target_scheme": "https",
             "scope_reference": target["scope_reference"],
             "scope_authorized_ports": sorted(scope_ports),
-            "network_observed_open_ports": sorted(network_open_ports(network_data)),
+            "network_observed_open_ports": [],
             "method": "OpenSSL s_client chain retrieval; Python cryptography parsing; curl.exe/Schannel system trust and hostname validation",
             "toolchain": {
                 "openssl": {
@@ -1150,7 +1175,8 @@ def command_version(_args: argparse.Namespace) -> int:
     print("Primary  : OpenSSL s_client certificate-chain retrieval")
     print("Validate : curl.exe/Schannel trust + hostname validation")
     print("Parser   : Python cryptography")
-    print("Baseline : 02-reconnaissance/network/network.yaml")
+    print("Target   : 02-reconnaissance/network/network.yaml")
+    print("Baseline : 03-infrastructure/portscan/portscan.yaml")
     print("Scope    : 01-preparation/scope/scope.yaml")
     print("Boundary : TLS protocol/cipher remain 3-008 / 3-009")
     print("Finding  : evidence only; no automatic vulnerability finding")
@@ -1160,9 +1186,10 @@ def command_version(_args: argparse.Namespace) -> int:
 def command_init(_args: argparse.Namespace) -> int:
     network_data = load_network()
     scope_data = load_scope()
-    target, authorized = require_authorized_target(network_data, scope_data)
+    target, authorized, inventory = require_authorized_target(network_data, scope_data)
 
     document = empty_document(network_data, authorized)
+    attach_portscan(document, inventory)
     document["certificate"]["status"] = "in-progress"
     save_yaml(certificate_file(), document)
     record("init", "in-progress")
@@ -1172,6 +1199,7 @@ def command_init(_args: argparse.Namespace) -> int:
     print(f"TARGET            : {target['hostname']}")
     print(f"CHECKLIST         : {CHECKLIST_ID}")
     print(f"AUTHORIZED PORT   : {TARGET_PORT}")
+    print(f"PORTSCAN BASELINE : {PORTSCAN_PATH.as_posix()}")
     print(f"FILE              : {certificate_file()}")
     return 0
 
@@ -1180,9 +1208,10 @@ def command_analyze(_args: argparse.Namespace) -> int:
     started = now_iso()
     network_data = load_network()
     scope_data = load_scope()
-    target, authorized = require_authorized_target(network_data, scope_data)
+    target, authorized, inventory = require_authorized_target(network_data, scope_data)
 
     cert_doc = empty_document(network_data, authorized)
+    attach_portscan(cert_doc, inventory)
     cert_doc["certificate"]["status"] = "in-progress"
     cert_doc["certificate"]["probe"]["started_at"] = started
 
@@ -1312,7 +1341,6 @@ def command_analyze(_args: argparse.Namespace) -> int:
     }
 
     # Keep project-level updated_at aligned with the top-level schema.
-    outer = empty_document(network_data, authorized)
     cert_doc["updated_at"] = now_iso()
     save_yaml(certificate_file(), cert_doc)
     record("analyze", "completed")
@@ -1439,18 +1467,31 @@ def command_verify(_args: argparse.Namespace) -> int:
 
 
 def command_status(_args: argparse.Namespace) -> int:
+    path = certificate_file()
+    if not path.exists():
+        print("[INFO] Certificate validation belum diinisialisasi.")
+        print(f"PROJECT    : {project_root().name}")
+        print(f"CHECKLIST  : {CHECKLIST_ID} {CHECKLIST_NAME}")
+        print("STATUS     : not-started")
+        print("RESULT     : not-assessed")
+        print("REVIEW     : -")
+        print(f"FILE       : {path}")
+        print(r"[NEXT] python.exe .\scripts\infrastructure\certificate.py init")
+        return 0
     try:
-        data = load_yaml(certificate_file(), "certificate.yaml")
+        data = load_yaml(path, "certificate.yaml")
+        require_project_id(data, "certificate.yaml")
+        cert = nested_payload(data, "certificate")
     except CertificateError as exc:
         print(f"[FAIL] {exc}")
         return 1
-    cert = nested_payload(data, "certificate")
     print(f"PROJECT    : {project_root().name}")
     print(f"CHECKLIST  : {CHECKLIST_ID}")
     print(f"STATUS     : {cert.get('status', '-')}")
     print(f"TARGET     : {cert.get('hostname', '-')}")
     print(f"RESULT     : {cert.get('assessment', {}).get('result', '-')}")
     print(f"REVIEW     : {1 if cert.get('assessment', {}).get('requires_review') else 0}")
+    print(f"FILE       : {path}")
     return 0
 
 
