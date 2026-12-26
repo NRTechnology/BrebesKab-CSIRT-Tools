@@ -16,6 +16,10 @@ Purpose:
 Design:
     - Does NOT repeat the reconnaissance TCP port scan.
     - Reads 02-reconnaissance/network/network.yaml.
+    - Reads 03-infrastructure/portscan/portscan.yaml, when present and
+      completed, as an additional source of observed-open TCP ports.
+      This closes the gap where 03-001 (Port Scan Inventory) records its
+      results separately from 02-003 (IP/Network reconnaissance).
     - Reads 01-preparation/scope/scope.yaml.
     - Only probes ports explicitly listed in the active in-scope entries.
     - Uses Nmap service/version detection (-sV).
@@ -108,6 +112,8 @@ SERVICE_FILE = "service.yaml"
 EVIDENCE_DIR = "evidence"
 NMAP_EVIDENCE_FILE = "nmap-service.xml"
 
+PORT_INVENTORY_PATH = Path("03-infrastructure/portscan/portscan.yaml")
+
 VALID_STATUSES = {
     "not-started",
     "in-progress",
@@ -166,6 +172,10 @@ def evidence_dir() -> Path:
 
 def nmap_evidence_file() -> Path:
     return evidence_dir() / NMAP_EVIDENCE_FILE
+
+
+def portscan_file() -> Path:
+    return project_root() / PORT_INVENTORY_PATH
 
 
 def load_yaml(path: Path, label: str) -> dict[str, Any]:
@@ -324,6 +334,47 @@ def load_scope() -> dict[str, Any]:
     return data
 
 
+def load_portscan() -> dict[str, Any] | None:
+    """
+    Load 03-infrastructure/portscan/portscan.yaml as a supplementary
+    source of observed-open TCP ports (checklist 03-001).
+
+    This file is optional from service.py's point of view: if it does
+    not exist, or its scan is not yet completed, it simply contributes
+    no additional ports. It is never a hard dependency the way
+    network.yaml and scope.yaml are, and it never expands authorization
+    on its own -- it only widens which recon evidence counts as
+    "observed open" when intersected against scope.yaml.
+    """
+    path = portscan_file()
+
+    if not path.exists():
+        return None
+
+    data = load_yaml(path, "portscan.yaml")
+
+    try:
+        require_project_id(data, "portscan.yaml")
+    except ServiceEnumerationError:
+        # A portscan.yaml belonging to a different project must never be
+        # trusted as evidence for this project.
+        return None
+
+    port_scan = data.get("port_scan")
+    if not isinstance(port_scan, dict):
+        return None
+
+    status = str(port_scan.get("status", "")).strip().lower()
+    if status != "completed":
+        return None
+
+    ports = port_scan.get("ports")
+    if not isinstance(ports, list):
+        return None
+
+    return data
+
+
 def target_from_network(
     network_data: dict[str, Any],
 ) -> dict[str, str]:
@@ -466,25 +517,12 @@ def get_authorized_tcp_ports(
     return sorted(authorized), references
 
 
-def intersect_with_recon_ports(
-    network_data: dict[str, Any],
-    authorized_tcp_ports: list[int],
-) -> tuple[list[int], list[int]]:
-    """
-    Return (ports_to_enumerate, authorized_but_not_observed_by_recon).
-
-    The service module is not a second port scanner. Therefore a port must
-    appear in both the explicit scope and the completed Recon network result.
-    """
-    network = nested_payload(network_data, "network")
-    ports = network.get("ports")
-
+def _extract_open_tcp_ports(ports: Any) -> set[int]:
+    """Return the set of ports marked protocol=tcp and state=open."""
     if not isinstance(ports, list):
-        raise ServiceEnumerationError(
-            "network.ports harus berupa list."
-        )
+        return set()
 
-    recon_tcp_open: set[int] = set()
+    open_tcp: set[int] = set()
 
     for item in ports:
         if not isinstance(item, dict):
@@ -502,7 +540,70 @@ def intersect_with_recon_ports(
             continue
 
         if 1 <= port <= 65535:
-            recon_tcp_open.add(port)
+            open_tcp.add(port)
+
+    return open_tcp
+
+
+def collect_recon_open_tcp_ports(
+    network_data: dict[str, Any],
+    portscan_data: dict[str, Any] | None,
+) -> tuple[list[int], dict[str, bool]]:
+    """
+    Return (recon_open_tcp_ports, sources_used).
+
+    recon_open_tcp_ports is the union of TCP ports observed open in:
+      - 02-reconnaissance/network/network.yaml ("network" source)
+      - 03-infrastructure/portscan/portscan.yaml ("portscan" source),
+        when that file exists and its scan is completed.
+
+    sources_used records which of those two files actually contributed
+    at least one open TCP port, for traceability in service.yaml.
+    """
+    network = nested_payload(network_data, "network")
+    network_ports = network.get("ports")
+
+    if not isinstance(network_ports, list):
+        raise ServiceEnumerationError(
+            "network.ports harus berupa list."
+        )
+
+    network_open = _extract_open_tcp_ports(network_ports)
+
+    portscan_open: set[int] = set()
+    if portscan_data is not None:
+        port_scan = portscan_data.get("port_scan", {})
+        if isinstance(port_scan, dict):
+            portscan_open = _extract_open_tcp_ports(port_scan.get("ports"))
+
+    recon_tcp_open = network_open | portscan_open
+
+    sources_used = {
+        "network": bool(network_open),
+        "portscan": bool(portscan_open),
+    }
+
+    return sorted(recon_tcp_open), sources_used
+
+
+def intersect_with_recon_ports(
+    network_data: dict[str, Any],
+    authorized_tcp_ports: list[int],
+    portscan_data: dict[str, Any] | None = None,
+) -> tuple[list[int], list[int]]:
+    """
+    Return (ports_to_enumerate, authorized_but_not_observed_by_recon).
+
+    The service module is not a second port scanner. Therefore a port must
+    appear in both the explicit scope and a completed recon result -- now
+    drawn from network.yaml and/or portscan.yaml (see
+    collect_recon_open_tcp_ports).
+    """
+    recon_open_list, _sources = collect_recon_open_tcp_ports(
+        network_data,
+        portscan_data,
+    )
+    recon_tcp_open = set(recon_open_list)
 
     authorized = set(authorized_tcp_ports)
 
@@ -877,12 +978,18 @@ def parse_nmap_xml(path: Path) -> list[dict[str, Any]]:
 def empty_document(
     network_data: dict[str, Any],
     scope_data: dict[str, Any],
+    portscan_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = target_from_network(network_data)
     authorized_ports, scope_refs = get_authorized_tcp_ports(scope_data)
+    recon_open_ports, recon_sources = collect_recon_open_tcp_ports(
+        network_data,
+        portscan_data,
+    )
     ports_to_enumerate, missing_from_recon = intersect_with_recon_ports(
         network_data,
         authorized_ports,
+        portscan_data,
     )
 
     return {
@@ -903,12 +1010,18 @@ def empty_document(
             "source_network": (
                 "02-reconnaissance/network/network.yaml"
             ),
+            "source_portscan": (
+                "03-infrastructure/portscan/portscan.yaml"
+                if recon_sources.get("portscan")
+                else ""
+            ),
             "source_scope": (
                 "01-preparation/scope/scope.yaml"
             ),
             "method": "nmap -sV --version-light",
             "authorized_tcp_ports": authorized_ports,
-            "recon_open_tcp_ports": [],
+            "recon_open_tcp_ports": recon_open_ports,
+            "recon_sources_used": recon_sources,
             "ports_to_enumerate": ports_to_enumerate,
             "authorized_not_observed_by_recon": missing_from_recon,
             "scope_items": scope_refs,
@@ -970,13 +1083,14 @@ def load_service() -> dict[str, Any]:
 def cmd_init() -> int:
     network_data = load_network()
     scope_data = load_scope()
+    portscan_data = load_portscan()
 
     path = service_file()
 
     service_dir().mkdir(parents=True, exist_ok=True)
     evidence_dir().mkdir(parents=True, exist_ok=True)
 
-    data = empty_document(network_data, scope_data)
+    data = empty_document(network_data, scope_data, portscan_data)
     save_yaml(path, data)
 
     record(
@@ -1013,14 +1127,20 @@ def cmd_init() -> int:
 def cmd_enumerate() -> int:
     network_data = load_network()
     scope_data = load_scope()
+    portscan_data = load_portscan()
 
     data = load_service()
     service = data["service"]
 
     authorized_ports, scope_refs = get_authorized_tcp_ports(scope_data)
+    recon_open_ports, recon_sources = collect_recon_open_tcp_ports(
+        network_data,
+        portscan_data,
+    )
     ports_to_enumerate, missing_from_recon = intersect_with_recon_ports(
         network_data,
         authorized_ports,
+        portscan_data,
     )
 
     target = target_from_network(network_data)
@@ -1032,26 +1152,17 @@ def cmd_enumerate() -> int:
     service["target_ip"] = target["target_ip"]
     service["hostname"] = target["hostname"]
     service["target_url"] = target["target_url"]
+    service["source_portscan"] = (
+        "03-infrastructure/portscan/portscan.yaml"
+        if recon_sources.get("portscan")
+        else ""
+    )
+    service["recon_sources_used"] = recon_sources
     service["updated_at"] = now_iso()
 
-    # Record the TCP ports seen by Recon for traceability.
-    network = network_data["network"]
-    recon_ports: list[int] = []
-
-    for item in network.get("ports", []):
-        if not isinstance(item, dict):
-            continue
-
-        if (
-            str(item.get("protocol", "")).lower() == "tcp"
-            and str(item.get("state", "")).lower() == "open"
-        ):
-            try:
-                recon_ports.append(int(item.get("port")))
-            except (TypeError, ValueError):
-                continue
-
-    service["recon_open_tcp_ports"] = sorted(set(recon_ports))
+    # Record the TCP ports seen open by Recon (network.yaml) and/or by the
+    # Infrastructure port scan inventory (portscan.yaml) for traceability.
+    service["recon_open_tcp_ports"] = recon_open_ports
 
     if not authorized_ports:
         service["status"] = "blocked"
@@ -1279,6 +1390,55 @@ def cmd_show() -> int:
     return 0
 
 
+def read_port_inventory(service: dict[str, Any]) -> dict[str, Any] | None:
+    """Read the TCP inventory for reporting, independently of execution scope."""
+    path = project_root() / PORT_INVENTORY_PATH
+    if not path.is_file():
+        return None
+    data = load_yaml(path, "portscan.yaml")
+    require_project_id(data, "portscan.yaml")
+    scan = data.get("port_scan")
+    if data.get("checklist_id") != "03-001" or not isinstance(scan, dict):
+        raise ServiceEnumerationError("Struktur evidence 03-001 tidak valid.")
+    if scan.get("hostname") != service.get("hostname"):
+        raise ServiceEnumerationError("Hostname evidence 03-001 berbeda dari service.yaml.")
+    if scan.get("target_ip") and scan["target_ip"] != service.get("target_ip"):
+        raise ServiceEnumerationError("IP evidence 03-001 berbeda dari service.yaml.")
+    if scan.get("status") != "completed" or not isinstance(scan.get("ports"), list):
+        raise ServiceEnumerationError("Evidence 03-001 belum completed atau daftar port tidak valid.")
+    open_ports = set()
+    for entry in scan["ports"]:
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("port")) is not int
+            or not 1 <= entry["port"] <= 65535
+            or entry.get("protocol") != "tcp"
+        ):
+            raise ServiceEnumerationError("Entri port TCP pada evidence 03-001 tidak valid.")
+        if entry.get("state") == "open":
+            open_ports.add(entry["port"])
+    return {
+        "source": PORT_INVENTORY_PATH.as_posix(),
+        "activity_id": data.get("activity_id"),
+        "completed_at": scan.get("completed_at"),
+        "open_tcp_ports": sorted(open_ports),
+    }
+
+
+def cmd_report() -> int:
+    data = load_service()
+    service = data["service"]
+    report = {
+        "project_id": data["project_id"],
+        "checklist_id": "03-002",
+        "service_status": service["status"],
+        "port_inventory": read_port_inventory(service),
+        "service_results": service.get("results", []),
+    }
+    print(yaml.safe_dump(report, allow_unicode=True, sort_keys=False).rstrip())
+    return 0
+
+
 def cmd_status() -> int:
     data = load_service()
     service = data["service"]
@@ -1316,6 +1476,11 @@ def cmd_status() -> int:
         f"Filtered/other     : {summary.get('filtered_or_other', 0)}"
     )
     print(f"Evidence           : {service.get('nmap', {}).get('evidence', '-')}")
+    inventory = read_port_inventory(service)
+    if inventory is not None:
+        ports = ", ".join(map(str, inventory["open_tcp_ports"])) or "-"
+        print(f"TCP inventory      : {ports}")
+        print(f"Inventory source   : {inventory['source']}")
     print(f"File               : {service_file()}")
 
     missing = service.get("authorized_not_observed_by_recon") or []
@@ -1334,6 +1499,12 @@ def cmd_verify() -> int:
     service = data["service"]
 
     errors: list[str] = []
+    try:
+        inventory = read_port_inventory(service)
+        if inventory is not None:
+            print(f"[PASS] Evidence 03-001 sesuai target ({len(inventory['open_tcp_ports'])} port TCP terbuka).")
+    except ServiceEnumerationError as exc:
+        errors.append(str(exc))
 
     if service.get("checklist_id") != CHECKLIST_ID:
         errors.append("Checklist ID tidak sesuai 3-002.")
@@ -1493,6 +1664,7 @@ def print_help() -> None:
         "  python scripts/infrastructure/service.py enumerate\n"
         "  python scripts/infrastructure/service.py list\n"
         "  python scripts/infrastructure/service.py show\n"
+        "  python scripts/infrastructure/service.py report\n"
         "  python scripts/infrastructure/service.py verify\n"
         "  python scripts/infrastructure/service.py status\n"
         "  python scripts/infrastructure/service.py remove\n"
@@ -1521,6 +1693,7 @@ def main(argv: list[str] | None = None) -> int:
             "enumerate",
             "list",
             "show",
+            "report",
             "verify",
             "status",
             "remove",
@@ -1547,6 +1720,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "show":
             return cmd_show()
+
+        if args.command == "report":
+            return cmd_report()
 
         if args.command == "verify":
             return cmd_verify()
