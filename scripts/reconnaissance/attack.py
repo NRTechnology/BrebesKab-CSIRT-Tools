@@ -188,7 +188,13 @@ def _validate_project_id(data: dict[str, Any], name: str) -> None:
 def _status(data: dict[str, Any], section: str) -> str:
     value = data.get(section)
     if isinstance(value, dict):
-        return str(value.get("status", "")).lower()
+        status = str(value.get("status", "")).strip().lower()
+        if section == "subdomain" and status == "not-started":
+            review = value.get("owner_inventory_review")
+            if isinstance(review, dict) and review.get("status") == "completed":
+                # Owner review supplies evidence without running discovery methods.
+                return "partial"
+        return status
     return ""
 
 
@@ -441,7 +447,8 @@ def _collect_subdomains(data: dict[str, Any]) -> dict[str, Any]:
         "resolved_count": int(
             summary.get("resolved_total", resolved) or resolved
         ),
-        "status": str(subdomain.get("status", "")),
+        "status": _status(data, "subdomain"),
+        "owner_inventory_review": subdomain.get("owner_inventory_review"),
         "dns_environment": subdomain.get("dns_environment", {}),
     }
 
@@ -1159,6 +1166,7 @@ def help_text() -> None:
 
 Usage:
   python scripts/reconnaissance/attack.py <command>
+  python scripts/reconnaissance/attack.py --help
 
 Commands:
   init       Initialize attack surface mapping from reconnaissance results
@@ -1169,6 +1177,7 @@ Commands:
   status     Show attack surface mapping status
   remove     Remove attack surface mapping data
   version    Show script version
+  help       Show this help (also -h or --help)
 
 Method:
   Aggregates existing reconnaissance evidence.
@@ -1201,10 +1210,12 @@ def main() -> int:
         "status": status,
         "remove": remove,
         "version": version,
-        "help": lambda: (help_text() or 0),
     }
 
     command = sys.argv[1].lower() if len(sys.argv) > 1 else "help"
+    if command in {"help", "-h", "--help"}:
+        help_text()
+        return 0
 
     if command not in commands:
         print(f"[FAIL] Command tidak dikenal: {command}")
