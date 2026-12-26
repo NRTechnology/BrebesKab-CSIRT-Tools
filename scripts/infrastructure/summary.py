@@ -25,7 +25,7 @@ Design:
     - The summary is an aggregation layer, not a replacement for evidence.
 
 Infrastructure checklists:
-    3-001 TCP port scanning
+    03-001 TCP port scanning
     3-002 Service enumeration
     3-003 Unnecessary port exposure
     3-004 Administrative service exposure
@@ -75,11 +75,11 @@ import yaml
 
 from activity import record_activity
 from context import require_active_project
+from infrastructure.portscan import CHECKLIST_ID as PORT_CHECKLIST_ID, RESULT_PATH, read_legacy_evidence
 
 
 VERSION = "1.0.1"
 
-RECON_DIR_NAME = "02-reconnaissance"
 INFRA_DIR_NAME = "03-infrastructure"
 SUMMARY_DIR_NAME = "summary"
 SUMMARY_FILE_NAME = "summary.yaml"
@@ -92,11 +92,11 @@ VALID_STATUSES = {
 
 CHECKLISTS = (
     {
-        "id": "3-001",
+        "id": PORT_CHECKLIST_ID,
         "name": "TCP port scanning",
         "source_key": "network",
-        "relative_path": Path(RECON_DIR_NAME) / "network" / "network.yaml",
-        "root_key": "network",
+        "relative_path": RESULT_PATH,
+        "root_key": "port_scan",
     },
     {
         "id": "3-002",
@@ -238,13 +238,18 @@ def load_source_documents() -> dict[str, dict[str, Any]]:
     documents: dict[str, dict[str, Any]] = {}
 
     for source_key in UNIQUE_SOURCE_KEYS:
-        documents[source_key] = load_yaml(source_path(source_key))
+        path = source_path(source_key)
+        if source_key == "network" and not path.exists():
+            ctx = project_context()
+            documents[source_key] = read_legacy_evidence(ctx.project_path, ctx.project_id)
+        else:
+            documents[source_key] = load_yaml(path)
 
     return documents
 
 
 def get_module_payload(name: str, data: dict[str, Any]) -> dict[str, Any]:
-    nested = data.get(name)
+    nested = data.get("port_scan" if name == "network" else name)
 
     if isinstance(nested, dict):
         return nested
@@ -257,6 +262,8 @@ def module_status(name: str, data: dict[str, Any]) -> str:
     status = payload.get("status")
 
     if isinstance(status, str):
+        if name == "network" and status == "not-run":
+            return "not-started"
         return status.strip().lower()
 
     status = data.get("status")
@@ -470,7 +477,11 @@ def build_checklist_records(
         record: dict[str, Any] = {
             "id": checklist["id"],
             "name": checklist["name"],
-            "source": str(checklist["relative_path"]).replace("\\", "/"),
+            "source": (
+                payload.get("source", str(checklist["relative_path"]))
+                if source_key == "network" and not source_path(source_key).is_file()
+                else str(checklist["relative_path"])
+            ).replace("\\", "/"),
             "source_key": source_key,
             "status": statuses[source_key],
             "result": result_for(
@@ -761,10 +772,7 @@ def build_review_items(
 def build_highlights(
     documents: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    network = documents["network"].get(
-        "network",
-        documents["network"],
-    )
+    network = get_module_payload("network", documents["network"])
     service = documents["service"].get(
         "service",
         documents["service"],
@@ -1447,7 +1455,7 @@ Commands:
   version   Show script version.
 
 Aggregation:
-  3-001  TCP port scanning
+  03-001 TCP port scanning
   3-002  Service enumeration
   3-003  Unnecessary port exposure
   3-004  Administrative service exposure
@@ -1475,7 +1483,7 @@ def main() -> int:
         print("Phase    : 03 Infrastructure")
         print("Item     : 03-011 Infrastructure Summary")
         print("Schema   : 1.0")
-        print("Sources  : 3-001 through 3-010")
+        print("Sources  : 03-001, then 3-002 through 3-010")
         print("Boundary : aggregation only; no active probing")
         return 0
 

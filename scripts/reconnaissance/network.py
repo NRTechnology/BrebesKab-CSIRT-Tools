@@ -18,8 +18,7 @@ Design:
     - After "init", this module uses network.yaml as its own state file.
     - "resolve" performs basic IP/network discovery for the target
       hostname using the system resolver.
-    - "scan" optionally performs a controlled TCP port discovery using
-      Nmap for the in-scope target IP.
+    - Historical port scan evidence may be read by the Infrastructure phase.
     - No vulnerability testing is performed by this module.
     - No credentials, tokens, or sensitive application data are stored.
 
@@ -31,7 +30,6 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -531,165 +529,6 @@ def discover(
     return data
 
 
-def _find_nmap() -> Optional[str]:
-    """Return nmap executable name when available."""
-    try:
-        result = subprocess.run(
-            ["nmap", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    if result.returncode == 0:
-        return "nmap"
-
-    return None
-
-
-def scan_ports(
-    *,
-    context: Optional[ProjectContext] = None,
-) -> dict[str, Any]:
-    """
-    Perform controlled TCP port discovery with Nmap.
-
-    The scan is limited to the target IPs already recorded in
-    network.yaml. It does not perform vulnerability scripts.
-    """
-    if context is None:
-        context = require_active_project()
-
-    data = _load_network(context)
-    network = data["network"]
-
-    ipv4 = _validate_ip_list(
-        network.get("ipv4", []),
-        4,
-        "ipv4",
-    )
-
-    if not ipv4:
-        raise NetworkError(
-            "Belum ada IPv4 target.\n"
-            "Jalankan terlebih dahulu:\n"
-            "  python scripts/reconnaissance/network.py discover"
-        )
-
-    nmap = _find_nmap()
-
-    if not nmap:
-        raise NetworkError(
-            "Nmap tidak ditemukan pada PATH."
-        )
-
-    target = ipv4[0]
-    command = [
-        nmap,
-        "-Pn",
-        "--top-ports",
-        "100",
-        "--open",
-        target,
-    ]
-
-    started_at = _now()
-
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise NetworkError(
-            f"Nmap timeout setelah 120 detik untuk {target}."
-        ) from exc
-    except OSError as exc:
-        raise NetworkError(f"Gagal menjalankan Nmap: {exc}") from exc
-
-    completed_at = _now()
-
-    if result.returncode != 0:
-        raise NetworkError(
-            "Nmap gagal dijalankan.\n"
-            + (result.stderr.strip() or result.stdout.strip())
-        )
-
-    ports: list[dict[str, Any]] = []
-
-    for line in result.stdout.splitlines():
-        line = line.strip()
-
-        if not line:
-            continue
-
-        # Typical Nmap line:
-        # 443/tcp open https
-        parts = line.split()
-
-        if len(parts) < 2:
-            continue
-
-        port_protocol = parts[0]
-        state = parts[1]
-
-        if "/" not in port_protocol or state != "open":
-            continue
-
-        port_number, protocol = port_protocol.split("/", 1)
-
-        if not port_number.isdigit():
-            continue
-
-        service = parts[2] if len(parts) >= 3 else ""
-
-        ports.append(
-            {
-                "port": int(port_number),
-                "protocol": protocol,
-                "state": state,
-                "service": service,
-            }
-        )
-
-    network["ports"] = ports
-    network["port_scan"] = {
-        "status": "completed",
-        "tool": "nmap",
-        "command": " ".join(command),
-        "started_at": started_at,
-        "completed_at": completed_at,
-    }
-    network["status"] = "in-progress"
-
-    _save_network(context, data)
-
-    try:
-        record_activity(
-            phase="02-reconnaissance",
-            item="02-003",
-            action=(
-                f"TCP port discovery recorded with Nmap: "
-                f"{target} ({len(ports)} open ports)"
-            ),
-            status="in-progress",
-            context=context,
-        )
-    except ActivityError as exc:
-        raise NetworkError(
-            f"Port discovery berhasil disimpan, "
-            f"tetapi activity gagal dicatat.\n{exc}"
-        ) from exc
-
-    return data
-
-
 def validate(
     *,
     context: Optional[ProjectContext] = None,
@@ -737,11 +576,6 @@ def validate(
 
     if not ipv4 and not ipv6:
         errors.append("Minimal satu alamat IPv4 atau IPv6 harus tersedia.")
-
-    ports = network.get("ports")
-
-    if not isinstance(ports, list):
-        errors.append("ports harus berupa list.")
 
     return errors
 
@@ -872,11 +706,6 @@ def print_summary(
         f"Network Ranges   : "
         f"{', '.join(network.get('network_ranges', [])) or '-'}"
     )
-    print(f"Open Ports       : {len(network.get('ports', []))}")
-    print(
-        f"Port Scan        : "
-        f"{network.get('port_scan', {}).get('status', '-')}"
-    )
     print(f"Scope Reference  : {network.get('scope_reference', '')}")
     print(f"File             : {network_file(context)}")
 
@@ -932,7 +761,6 @@ def print_help() -> None:
         "Usage:\n"
         "  python scripts/reconnaissance/network.py init\n"
         "  python scripts/reconnaissance/network.py discover\n"
-        "  python scripts/reconnaissance/network.py scan\n"
         "  python scripts/reconnaissance/network.py list\n"
         "  python scripts/reconnaissance/network.py show\n"
         "  python scripts/reconnaissance/network.py verify\n"
@@ -945,7 +773,6 @@ def print_help() -> None:
         "\n"
         "init      Read completed dns.yaml and create network.yaml.\n"
         "discover  Discover target IP addresses from network.yaml.\n"
-        "scan      Run controlled Nmap TCP top-100 port discovery.\n"
         "list      Show a concise network reconnaissance summary.\n"
         "show      Show the complete network reconnaissance document.\n"
         "verify    Validate the network reconnaissance and mark completed.\n"
@@ -991,22 +818,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"IPv6     : "
                 f"{', '.join(network.get('ipv6', [])) or '-'}"
             )
-            return 0
-
-        if command == "scan":
-            data = scan_ports(context=context)
-            ports = data["network"].get("ports", [])
-
-            print("[PASS] TCP port discovery berhasil.")
-            print(f"Target   : {data['network'].get('ipv4', ['-'])[0]}")
-            print(f"Open     : {len(ports)}")
-
-            for item in ports:
-                print(
-                    f"  {item['port']}/{item['protocol']} "
-                    f"{item['service']}".rstrip()
-                )
-
             return 0
 
         if command == "list":

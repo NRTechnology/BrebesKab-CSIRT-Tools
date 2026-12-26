@@ -598,6 +598,11 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                 record["format"] = parser
                 record["structured"] = True
                 summary = extract_summary(redacted)
+                if rel == "03-infrastructure/portscan/portscan.yaml" and isinstance(redacted, dict):
+                    scan = redacted.get("port_scan")
+                    if isinstance(scan, dict):
+                        summary["checklist_ids"] = ["03-001"]
+                        summary["status"] = scan.get("status")
                 summary["checklist_ids"] = sorted({
                     LEGACY_RECON_IDS.get(item, item) for item in summary["checklist_ids"]
                 })
