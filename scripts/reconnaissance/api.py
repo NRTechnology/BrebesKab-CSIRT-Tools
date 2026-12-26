@@ -674,7 +674,7 @@ def _load_api() -> dict[str, Any]:
     return data
 
 
-def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True) -> int:
+def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True, *, local_only: bool = False) -> int:
     data = _load_api()
     api = data["api"]
     base_url = str(api.get("base_url", "")).strip()
@@ -683,6 +683,9 @@ def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True) -> int
     if timeout < 1:
         print("[FAIL] Timeout harus >= 1.")
         return 1
+    if local_only and api.get("status") == "completed":
+        print("[INFO] API Discovery sudah completed.")
+        return 0
 
     analysis = list(api.get("endpoint_analysis") or [])
     endpoint_candidates = [
@@ -690,13 +693,14 @@ def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True) -> int
         if str(item.get("classification", "unknown")) in {"api-candidate", "possible-api"}
     ]
 
-    probe_targets = _baseline_probe_targets(base_url) if probe_baseline else []
+    probe_targets = _baseline_probe_targets(base_url) if probe_baseline and not local_only else []
     candidates = _unique(endpoint_candidates)
 
     api["status"] = "in-progress"
     api["endpoint_analysis"] = analysis
     api["candidates"] = candidates
     api["probe_targets"] = probe_targets
+    api["execution_mode"] = "local-evidence-only" if local_only else "http-validation"
     api["same_host_count"] = len(analysis)
     api["updated_at"] = now_iso()
     _save_yaml(api_file(), data)
@@ -707,15 +711,16 @@ def discover(timeout: int = REQUEST_TIMEOUT, probe_baseline: bool = True) -> int
     print(f"[INFO] Same-host           : {len(analysis)}")
     print(f"[INFO] Pre-existing API candidates : {len(endpoint_candidates)}")
     print(f"[INFO] Dictionary probe targets : {len(probe_targets)}")
-    print(f"[INFO] GET probes          : {len(candidates) + len(probe_targets)}")
-    print("[INFO] Method              : evidence-driven classification + controlled GET")
+    all_probe_targets = [] if local_only else _unique(candidates + probe_targets)
+    print(f"[INFO] GET probes          : {len(all_probe_targets)}")
+    print("[INFO] Method              : local evidence classification" if local_only else
+          "[INFO] Method              : evidence-driven classification + controlled GET")
     print("[INFO] State-changing HTTP : disabled")
-    print("[INFO] Dictionary          : temporary built-in baseline")
+    print("[INFO] Dictionary          : disabled" if local_only else
+          "[INFO] Dictionary          : temporary built-in baseline")
 
     _record_activity(f"API discovery started: {base_url}", "in-progress")
     probes: list[dict[str, Any]] = []
-
-    all_probe_targets = _unique(candidates + probe_targets)
 
     for index, candidate in enumerate(all_probe_targets, 1):
         url = str(candidate.get("url", "")).strip()
@@ -1090,6 +1095,7 @@ Usage:
 
 Commands:
   init       Analyze all endpoints from endpoint.yaml and initialize api.yaml
+  record-local  Record the existing endpoint analysis without HTTP requests
   discover   Verify only API/possible-API candidates with safe GET requests
   list       List endpoint classifications and evidence
   show       Show complete API discovery document
@@ -1108,6 +1114,7 @@ def main() -> int:
     commands = {
         "init": init,
         "discover": discover,
+        "record-local": lambda: discover(local_only=True),
         "list": list_items,
         "show": show,
         "verify": verify,
