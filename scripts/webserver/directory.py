@@ -41,6 +41,9 @@ import requests
 import typer
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from context import require_active_project
+
 
 APP_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
@@ -49,7 +52,6 @@ CHECKLIST_ID = "04-002"
 CHECKLIST_NAME = "Directory listing / directory indexing exposure"
 PHASE_NAME = "04 Web Server Configuration"
 
-PROJECT_ID = "PENTEST-2026-002"
 
 REQUEST_TIMEOUT = 15
 MAX_BODY_BYTES = 65536
@@ -108,7 +110,7 @@ def repo_root() -> Path:
 
 
 def project_root() -> Path:
-    return repo_root() / "projects" / PROJECT_ID
+    return require_active_project().project_path
 
 
 def scope_path() -> Path:
@@ -568,11 +570,12 @@ def load_version_cves() -> tuple[list[dict[str, Any]], str]:
 
 def initialize_artifact() -> dict[str, Any]:
     """Create the canonical Web Server 04-002 artifact envelope."""
+    context = require_active_project()
     scope = get_scope_context()
     recon_path = recon_directory_path()
     return {
         "schema_version": SCHEMA_VERSION,
-        "project_id": PROJECT_ID,
+        "project_id": context.project_id,
         "checklist": {
             "id": CHECKLIST_ID,
             "name": CHECKLIST_NAME,
@@ -581,11 +584,11 @@ def initialize_artifact() -> dict[str, Any]:
         },
         "status": "initialized",
         "target": {
-            "application": "Bangsaku",
+            "application": context.application,
             "hostname": scope["hostname"],
             "url": scope["target_url"],
-            "environment": "Production",
-            "assessment_type": "Grey Box",
+            "environment": context.environment,
+            "assessment_type": context.assessment_type,
             "authorized_ports": scope["ports"],
             "scope_id": scope["scope_id"],
             "scope_reference": scope["scope_reference"],
@@ -694,7 +697,7 @@ def init() -> None:
         artifact = initialize_artifact()
         save_yaml(artifact_path(), artifact)
         print("[PASS] Directory Listing berhasil diinisialisasi.")
-        print(f"PROJECT : {PROJECT_ID}")
+        print(f"PROJECT : {project_root().name}")
         print(f"TARGET  : {artifact['target']['hostname']}")
         print(
             "PORTS   : "
@@ -702,7 +705,7 @@ def init() -> None:
                 str(p) for p in artifact["target"]["authorized_ports"]
             )
         )
-        print(f"SOURCE  : {artifact['directory_legacy_removed']['source']['recon_directory']}")
+        print(f"SOURCE  : {artifact['baseline']['recon_directory']}")
         print(f"FILE    : {artifact_path()}")
     except Exception as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
@@ -899,7 +902,7 @@ def analyze() -> None:
         save_yaml(artifact_path(), artifact)
 
         print("[PASS] Directory Listing berhasil dianalisis.")
-        print(f"PROJECT         : {PROJECT_ID}")
+        print(f"PROJECT         : {project_root().name}")
         print(f"TARGET          : {scope['hostname']}")
         print(f"RECON PATHS     : {len(recon_results)}")
         print(f"CANDIDATES      : {len(candidates)}")
@@ -923,7 +926,13 @@ def analyze() -> None:
 def status() -> None:
     """Show concise lifecycle status."""
     try:
-        data = load_yaml(artifact_path())
+        path = artifact_path()
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Directory Listing belum diinisialisasi: {path}\n"
+                "Jalankan terlebih dahulu: python scripts/webserver/directory.py init"
+            )
+        data = load_yaml(path)
         summary = data.get("summary", {})
         assessment = data.get("assessment", {})
         cve = data.get("cve_correlation", {})
@@ -994,7 +1003,7 @@ def show() -> None:
     try:
         if not artifact_path().is_file():
             raise FileNotFoundError(f"Artifact belum ditemukan: {artifact_path()}")
-        print(f"PROJECT: {PROJECT_ID}")
+        print(f"PROJECT: {project_root().name}")
         print(f"FILE   : {artifact_path()}")
         print()
         print(artifact_path().read_text(encoding="utf-8"))
@@ -1012,7 +1021,7 @@ def verify() -> None:
 
         if data.get("schema_version") != SCHEMA_VERSION:
             errors.append("schema_version tidak sesuai.")
-        if data.get("project_id") != PROJECT_ID:
+        if data.get("project_id") != project_root().name:
             errors.append("project_id tidak sesuai.")
 
         checklist = data.get("checklist", {})
