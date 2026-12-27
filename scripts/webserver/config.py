@@ -22,13 +22,14 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 import typer
 import yaml
 
 APP_NAME = "BrebesKab-CSIRT-Tools config.py"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.6"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-005"
 CHECKLIST_NAME = "Web server configuration exposure"
@@ -172,35 +173,23 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def active_context():
+    scripts = str(Path(__file__).resolve().parents[1])
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from context import require_active_project
+    return require_active_project()
+
+
 def discover_project_id(repo_root: Path) -> str:
-    candidates = list(
-        (repo_root / "projects").glob("*/02-reconnaissance/network/network.yaml")
-    )
-    if len(candidates) == 1:
-        data = load_yaml(candidates[0])
-        value = str(
-            data.get("project_id")
-            or data.get("network", {}).get("project_id")
-            or ""
-        ).strip()
-        if value:
-            return value
-
-    active = list((repo_root / "projects").glob("*/active-project.yaml"))
-    if len(active) == 1:
-        data = load_yaml(active[0])
-        value = str(data.get("project_id") or "").strip()
-        if value:
-            return value
-
-    if candidates:
-        return candidates[0].parents[2].name
-
-    raise RuntimeError("Tidak dapat menemukan active project di projects/.")
+    return str(active_context().project_id)
 
 
 def project_dir(repo_root: Path, project_id: str) -> Path:
-    path = repo_root / "projects" / project_id
+    context = active_context()
+    path = Path(context.project_path).resolve()
+    if str(context.project_id) != project_id or path.name != project_id:
+        raise ValueError("Active project berubah atau metadata project tidak sesuai.")
     if not path.is_dir():
         raise FileNotFoundError(f"Project path tidak ditemukan: {path}")
     return path
@@ -230,6 +219,11 @@ def source_paths(repo_root: Path, project_id: str) -> dict[str, Path]:
 def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     sources = source_paths(repo_root, project_id)
     scope = load_yaml(sources["scope"])
+    active = active_context()
+    if str(active.project_id) != project_id:
+        raise ValueError("Active project berubah.")
+    if scope.get("project_id") and scope["project_id"] != project_id:
+        raise ValueError("Scope project_id tidak sesuai.")
 
     scope_block = scope.get("scope", {})
     items = scope_block.get("in_scope", []) if isinstance(scope_block, dict) else []
@@ -240,12 +234,17 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     authorized_ports: list[int] = []
     scope_id = ""
 
+    items = sorted(items, key=lambda item: 0 if isinstance(item, dict) and item.get("scope_id") == "IN-001" else 1)
     for item in items:
         if not isinstance(item, dict):
             continue
-        if item.get("type") != "domain":
+        if item.get("type") not in ("domain", "url"):
             continue
-        hostname = str(item.get("value") or "").strip()
+        raw_value = str(item.get("value") or "").strip()
+        parsed = urlparse(raw_value if "://" in raw_value else "//" + raw_value)
+        if parsed.scheme not in ("", "http", "https") or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.port is not None:
+            raise ValueError("Scope URL tidak kompatibel dengan metode existing.")
+        hostname = parsed.hostname or ""
         scope_id = str(item.get("scope_id") or "").strip()
         raw_ports = item.get("ports", [])
         if isinstance(raw_ports, list):
@@ -261,10 +260,13 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
 
     return {
         "hostname": hostname,
-        "target_url": f"https://{hostname}/",
+        "target_url": raw_value if parsed.scheme else f"https://{hostname}/",
         "authorized_ports": sorted(set(authorized_ports)),
         "scope_id": scope_id,
         "sources": sources,
+        "application": active.application,
+        "environment": active.environment,
+        "assessment_type": active.assessment_type,
     }
 
 
@@ -313,11 +315,11 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
             "status": "initialized",
         },
         "target": {
-            "application": "Bangsaku",
+            "application": context["application"],
             "hostname": context["hostname"],
             "url": context["target_url"],
-            "environment": "Production",
-            "assessment_type": "Black Box",
+            "environment": context["environment"],
+            "assessment_type": context["assessment_type"],
             "scope_id": context["scope_id"],
             "scope_reference": "01-preparation/scope/scope.yaml",
             "authorized_ports": context["authorized_ports"],
@@ -612,12 +614,39 @@ def version_cmd() -> None:
     print("Report redaction: separate report-generation layer")
 
 
+@app.command("status", help="Show the current 04-005 artifact status.")
+def status_cmd() -> None:
+    try:
+        repo_root = discover_repo_root()
+        project_id = discover_project_id(repo_root)
+        path = artifact_file(repo_root, project_id)
+        print(f"PROJECT   : {project_id}")
+        print(f"CHECKLIST : {CHECKLIST_ID}")
+        if not path.is_file():
+            print("STATUS    : not-initialized")
+            print(f"FILE      : {path}")
+            print("[INFO] Artifact belum diinisialisasi. Jalankan init terlebih dahulu.")
+            print(r"python .\scripts\webserver\config.py init")
+            return
+        data = load_yaml(path)
+        checklist = data.get("checklist", {})
+        if not isinstance(checklist, dict) or data.get("project_id") != project_id or checklist.get("id") != CHECKLIST_ID:
+            raise ValueError("Metadata artifact tidak sesuai dengan project/checklist.")
+        print(f"STATUS    : {checklist.get('status', 'unknown')}")
+        print(f"FILE      : {path}")
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        print(f"[FAIL] {exc}")
+        raise typer.Exit(code=1)
+
+
 @app.command("init")
 def init_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
     context = load_context(repo_root, project_id)
     path = artifact_file(repo_root, project_id)
+    if path.exists():
+        raise typer.BadParameter("Artifact sudah tersedia; init tidak boleh overwrite.")
     write_yaml(path, initial_artifact(context, project_id))
 
     print("[PASS] Web Server Configuration berhasil diinisialisasi.")
@@ -639,6 +668,8 @@ def analyze_cmd() -> None:
         )
 
     artifact = load_yaml(path)
+    if artifact.get("project_id") != project_id or artifact.get("checklist", {}).get("id") != CHECKLIST_ID:
+        raise typer.BadParameter("Metadata artifact tidak sesuai.")
     sources = context["sources"]
 
     checklist = artifact["checklist"]
@@ -653,6 +684,10 @@ def analyze_cmd() -> None:
         "directory": source_status(sources["directory"], "directory"),
     }
 
+    if context["authorized_ports"] != [80, 443] or any(c in context["hostname"] for c in "/\\:@?#") or any(c.isspace() for c in context["hostname"]):
+        raise typer.BadParameter("Scope tidak kompatibel dengan metode probe existing; analisis dihentikan.")
+    if any(target.get(k) != context[k] for k in ("hostname", "authorized_ports", "scope_id")):
+        raise typer.BadParameter("Target artifact berbeda dari scope aktif.")
     full_evidence: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
