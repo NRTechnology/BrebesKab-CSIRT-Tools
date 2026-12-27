@@ -16,6 +16,8 @@ Boundary
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 import json
 import re
 import sys
@@ -29,7 +31,7 @@ import typer
 import yaml
 
 APP_NAME = "BrebesKab-CSIRT-Tools config.py"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-005"
 CHECKLIST_NAME = "Web server configuration exposure"
@@ -149,15 +151,24 @@ def load_yaml(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+class NoAliasDumper(yaml.SafeDumper):
+    def ignore_aliases(self, data):
+        return True
+
+
 def write_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(
-        data,
-        sort_keys=False,
-        allow_unicode=True,
-        default_flow_style=False,
-    )
-    path.write_text(text, encoding="utf-8", newline="\n")
+    text = yaml.dump(data, Dumper=NoAliasDumper, sort_keys=False, allow_unicode=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -271,30 +282,16 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
 
 
 def source_status(path: Path, block_name: str) -> str:
-    """Read source status from canonical schema, with legacy fallback.
-
-    Canonical Web Server checklist artifacts keep completion status under
-    ``checklist.status``.  The legacy wrapper schema used a named block such
-    as ``webserver_version.status``.  Prefer the canonical location so the
-    reader follows the current 04-001 version.yaml without changing probe
-    behavior.
-    """
     try:
         data = load_yaml(path)
     except FileNotFoundError:
         return "not-available"
-
-    checklist = data.get("checklist", {})
-    if isinstance(checklist, dict):
-        status = checklist.get("status")
-        if status:
-            return str(status)
-
-    block = data.get(block_name, {})
-    if isinstance(block, dict):
-        return str(block.get("status") or "unknown")
-
-    return "unknown"
+    except (OSError, yaml.YAMLError):
+        return "read-error"
+    values = {str(block["status"]) for block in
+              (data, data.get("checklist"), data.get(block_name))
+              if isinstance(block, dict) and block.get("status")}
+    return "conflicting-status" if len(values) > 1 else next(iter(values), "unknown")
 
 
 def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]:
@@ -601,7 +598,7 @@ def compact_result(result: dict[str, Any], scheme: str, path: str) -> dict[str, 
     }
 
 
-@app.command("version")
+@app.command("version", help="Show tool version.")
 def version_cmd() -> None:
     print(f"config.py v{APP_VERSION}")
     print(f"Schema: {SCHEMA_VERSION}")
@@ -639,7 +636,7 @@ def status_cmd() -> None:
         raise typer.Exit(code=1)
 
 
-@app.command("init")
+@app.command("init", help="Initialize without overwriting existing artifact.")
 def init_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
@@ -655,7 +652,7 @@ def init_cmd() -> None:
     print(f"FILE    : {path}")
 
 
-@app.command("analyze")
+@app.command("analyze", help="Run existing bounded assessment once.")
 def analyze_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
@@ -670,6 +667,8 @@ def analyze_cmd() -> None:
     artifact = load_yaml(path)
     if artifact.get("project_id") != project_id or artifact.get("checklist", {}).get("id") != CHECKLIST_ID:
         raise typer.BadParameter("Metadata artifact tidak sesuai.")
+    if artifact["checklist"].get("status") != "initialized" or (evidence_root(repo_root, project_id) / "config-probes.json").exists():
+        raise typer.BadParameter("Evidence existing tidak boleh ditimpa.")
     sources = context["sources"]
 
     checklist = artifact["checklist"]
@@ -846,6 +845,7 @@ def analyze_cmd() -> None:
     artifact["errors"] = errors
     artifact["updated_at"] = now_iso()
 
+    update_metadata(artifact, repo_root, project_id, refresh=True)
     write_yaml(path, artifact)
 
     print("[PASS] Web Server Configuration berhasil dianalisis.")
@@ -862,7 +862,7 @@ def analyze_cmd() -> None:
     print(f"FILE            : {path}")
 
 
-@app.command("list")
+@app.command("list", help="List observations and review flags.")
 def list_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
@@ -877,16 +877,12 @@ def list_cmd() -> None:
     print("-" * 78)
 
     for item in data.get("results", []):
-        review = item.get("classification") in (
-            "accessible",
-            "access-controlled",
-            "error-information-disclosure",
-        )
+        review = review_required(item)
         print(
             f"{str(item.get('scheme', '')).upper():6} "
             f"{str(item.get('path', ''))[:26]:26} "
             f"{str(item.get('status_code', '')):7} "
-            f"{str(item.get('classification', ''))[:24]:24} "
+            f"{str(detail_classification(item)):32} "
             f"{str(review)}"
         )
 
@@ -895,7 +891,7 @@ def list_cmd() -> None:
     print(f"CVE CANDIDATES: {cve.get('candidate_count', 0)}")
 
 
-@app.command("show")
+@app.command("show", help="Show artifact metadata.")
 def show_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
@@ -913,7 +909,7 @@ def show_cmd() -> None:
     ))
 
 
-@app.command("verify")
+@app.command("verify", help="Validate artifact and evidence integrity.")
 def verify_cmd() -> None:
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
@@ -1103,6 +1099,13 @@ def verify_cmd() -> None:
     elif not (repo_root / evidence_rel).is_file():
         errors.append("File evidence config probes tidak ditemukan.")
 
+    try:
+        check_evidence(data, repo_root, project_id, require_hash=True)
+        if data.get("review_details") != review_details(data):
+            raise ValueError("review_details tidak konsisten.")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(str(exc))
+
     if errors:
         print("[FAIL] Web Server Configuration gagal validasi.")
         for error in errors:
@@ -1124,6 +1127,100 @@ def verify_cmd() -> None:
     print(f"[PASS] Review    : {summary.get('requires_review')}")
     print("[PASS] CVE Triage: configuration candidates are evidence; no automatic finding.")
     print("[PASS] Assessment: configuration exposure/CVE correlation dicatat sebagai evidence.")
+
+
+
+def detail_classification(item):
+    if item.get("classification") == "accessible":
+        return ("configuration-content-observed" if item.get("config_marker_hits")
+                else "accessible-unconfirmed")
+    return item.get("classification", "unknown")
+
+
+def review_required(item):
+    return bool(item.get("classification") in {"accessible", "redirect", "probe-error", "not-confirmed", "error-information-disclosure"}
+                or item.get("secret_pattern_observed") or item.get("error_information_disclosure"))
+
+
+def review_details(data):
+    rows = [r for r in data["results"] if review_required(r)]
+    return {"review_probe_count": len(rows),
+            "review_unique_path_count": len({r["path"] for r in rows}),
+            "requires_review": bool(rows or data.get("cve_correlation", {}).get("candidate_count"))}
+
+
+def check_evidence(data, root, pid, require_hash=False):
+    if data.get("project_id") != pid or data.get("schema_version") != SCHEMA_VERSION or data.get("checklist", {}).get("id") != CHECKLIST_ID or data["checklist"].get("status") != "completed":
+        raise ValueError("Artifact completed dengan identitas sesuai diperlukan.")
+    context = load_context(root, pid)
+    if any(data["target"].get(k) != context[k] for k in ("hostname", "scope_id", "authorized_ports")):
+        raise ValueError("Target artifact berbeda dari scope aktif.")
+    expected = (evidence_root(root, pid) / "config-probes.json").resolve()
+    if (root / data["evidence"]["config_probes"]).resolve() != expected:
+        raise ValueError("Evidence path tidak sesuai.")
+    raw = expected.read_bytes()
+    digest = sha256_bytes(raw)
+    previous = data["evidence"].get("sha256")
+    if (previous is not None and previous != digest) or (require_hash and not previous):
+        raise ValueError("Evidence SHA-256 tidak sesuai atau belum disegel.")
+    doc = json.loads(raw)
+    if doc.get("target") != data["target"]["url"]:
+        raise ValueError("Evidence target tidak sesuai.")
+    rows = doc["results"]
+    compact = [compact_result(r, r["scheme"], r["path"]) for r in rows]
+    if compact != data["results"]:
+        raise ValueError("Evidence dan results YAML tidak konsisten.")
+    if len(rows) != data["probe"]["request_count"]:
+        raise ValueError("Jumlah evidence tidak konsisten.")
+    return digest
+
+
+def update_metadata(data, root, pid, refresh=False):
+    digest = check_evidence(data, root, pid)
+    if refresh:
+        sources = source_paths(root, pid)
+        status = source_status(sources["version"], "webserver_version")
+        if status == "completed":
+            version = load_yaml(sources["version"])
+            if version.get("project_id") != pid or version.get("checklist", {}).get("id") != "04-001":
+                raise ValueError("Identitas baseline version tidak sesuai.")
+            if version.get("target", {}).get("hostname") != data["target"]["hostname"]:
+                raise ValueError("Hostname baseline version tidak sesuai.")
+            correlation = version.get("cve_correlation") or version.get("webserver_version", {}).get("cve_correlation", {})
+            data["cve_correlation"]["source_status"] = correlation.get("status", "unknown")
+        else:
+            data["cve_correlation"]["source_status"] = status
+        data["source_status"] = {"version": status, "directory": source_status(sources["directory"], "directory")}
+    data["evidence"]["sha256"] = digest
+    data["review_details"] = review_details(data)
+    data["metadata_tool_version"] = APP_VERSION
+    data["updated_at"] = now_iso()
+
+
+def offline_update(refresh):
+    try:
+        root = discover_repo_root()
+        pid = discover_project_id(root)
+        path = artifact_file(root, pid)
+        data = load_yaml(path)
+        update_metadata(data, root, pid, refresh=refresh)
+        write_yaml(path, data)
+        print("[PASS] Metadata updated; raw evidence unchanged.")
+        print("SHA256:", data["evidence"]["sha256"])
+        print("REVIEW:", data["review_details"])
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, yaml.YAMLError) as exc:
+        print(f"[FAIL] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command("seal-evidence", help="Seal existing evidence offline after consistency checks.")
+def seal_evidence_cmd():
+    offline_update(False)
+
+
+@app.command("refresh-baselines", help="Refresh baseline status offline without changing observations.")
+def refresh_baselines_cmd():
+    offline_update(True)
 
 
 if __name__ == "__main__":
