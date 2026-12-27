@@ -24,10 +24,13 @@ assessment boundary that later tools can consume.
 
 from __future__ import annotations
 
+import re
 import sys
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -202,6 +205,46 @@ def _validate_type(scope_type: str) -> str:
     return value
 
 
+def _valid_dns_name(hostname: str) -> bool:
+    try:
+        name = hostname.removesuffix(".").encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return len(name) <= 253 and all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in name.split(".")
+    )
+
+
+def _validate_scope_value(scope_type: str, value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ScopeError("Scope value tidak boleh kosong.")
+    if scope_type == "domain":
+        if not _valid_dns_name(value.removeprefix("*.")):
+            raise ScopeError("Tipe domain harus berisi hostname, tanpa skema, port, atau path. Gunakan tipe url untuk URL lengkap.")
+    if scope_type == "url":
+        message = "Tipe url harus berisi URL HTTP/HTTPS lengkap, misalnya https://example.invalid/."
+        if "\\" in value or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ScopeError(message)
+        try:
+            parsed = urlsplit(value)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError as exc:
+            raise ScopeError(message) from exc
+        if parsed.scheme not in {"http", "https"} or not host or port == 0 or parsed.netloc.endswith(":"):
+            raise ScopeError(message)
+        if parsed.username is not None or parsed.password is not None:
+            raise ScopeError("URL scope tidak boleh memuat username atau password.")
+        try:
+            ip_address(host)
+        except ValueError:
+            if not _valid_dns_name(host):
+                raise ScopeError("Hostname pada URL scope tidak valid.")
+    return value
+
+
 def _next_scope_id(items: list[dict[str, Any]], prefix: str) -> str:
     """Generate the next sequential scope item ID."""
     highest = 0
@@ -236,12 +279,9 @@ def add_in_scope(
         context = require_active_project()
 
     scope_type = _validate_type(scope_type)
-    value = value.strip()
+    value = _validate_scope_value(scope_type, value)
     description = description.strip()
     notes = notes.strip()
-
-    if not value:
-        raise ScopeError("Scope value tidak boleh kosong.")
 
     data = _load(context)
     items = data["scope"]["in_scope"]
@@ -282,11 +322,8 @@ def add_out_of_scope(
         context = require_active_project()
 
     scope_type = _validate_type(scope_type)
-    value = value.strip()
+    value = _validate_scope_value(scope_type, value)
     reason = reason.strip()
-
-    if not value:
-        raise ScopeError("Out-of-scope value tidak boleh kosong.")
 
     if not reason:
         raise ScopeError("Alasan out-of-scope wajib diisi.")
@@ -534,7 +571,8 @@ def interactive_add_in_scope(
         "Type (domain/url/ip/cidr/application/api/service/other)",
         required=True,
     )
-    value = _prompt("Value", required=True)
+    scope_type = _validate_type(scope_type)
+    value = _validate_scope_value(scope_type, _prompt("Value", required=True))
     description = _prompt("Description")
     ports = _parse_ports(_prompt("Ports (comma-separated)"))
     protocols = _parse_csv(_prompt("Protocols (comma-separated)"))
@@ -575,7 +613,8 @@ def interactive_add_out_of_scope(
         "Type (domain/url/ip/cidr/application/api/service/other)",
         required=True,
     )
-    value = _prompt("Value", required=True)
+    scope_type = _validate_type(scope_type)
+    value = _validate_scope_value(scope_type, _prompt("Value", required=True))
     reason = _prompt("Reason", required=True)
 
     item = add_out_of_scope(

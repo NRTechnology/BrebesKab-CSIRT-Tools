@@ -721,8 +721,14 @@ def analyze() -> None:
                 f"Recon directory artifact belum ditemukan: {recon_directory_path()}"
             )
 
-        artifact = initialize_artifact()
         scope = get_scope_context()
+        hostname = scope["hostname"]
+        if any(char in hostname for char in "/\\:@?#") or any(char.isspace() for char in hostname):
+            raise ValueError(
+                "Nilai scope pada modul ini bukan hostname. Analisis dihentikan "
+                "sebelum mengirim request agar URL yang salah tidak digunakan."
+            )
+        artifact = initialize_artifact()
         recon = load_yaml(recon_directory_path())
         recon_status = str(
             recon.get("directory", {}).get("status", recon.get("status", ""))
