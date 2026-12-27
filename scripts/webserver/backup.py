@@ -1710,6 +1710,23 @@ def is_observation(probe: Dict[str, Any]) -> bool:
     }
 
 
+def command_status(project_root: Path) -> int:
+    artifact_path, _ = resolve_artifact_paths(project_root)
+    if not artifact_path.is_file():
+        print("[FAIL] Artifact 04-004 belum diinisialisasi.")
+        print(f"PROJECT : {project_root.name}")
+        print(f"FILE    : {artifact_path}")
+        print("Jalankan terlebih dahulu: python scripts/webserver/backup.py init")
+        return 1
+
+    artifact = load_yaml(artifact_path)
+    print(f"PROJECT   : {project_root.name}")
+    print("CHECKLIST : 04-004")
+    print(f"STATUS    : {artifact.get('status', 'unknown')}")
+    print(f"FILE      : {artifact_path}")
+    return 0
+
+
 def command_list(project_root: Path) -> int:
     artifact_path, _ = resolve_artifact_paths(project_root)
 
@@ -2148,6 +2165,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("version")
     subparsers.add_parser("init")
+    subparsers.add_parser("status", help="Show the current 04-004 artifact status.")
     subparsers.add_parser("list")
     subparsers.add_parser("show")
     subparsers.add_parser("verify")
@@ -2187,6 +2205,9 @@ def main() -> int:
     try:
         if args.command == "init":
             return command_init(project_root)
+
+        if args.command == "status":
+            return command_status(project_root)
 
         if args.command == "analyze":
             return command_analyze(

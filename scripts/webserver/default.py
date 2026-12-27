@@ -24,7 +24,6 @@ import hashlib
 import json
 import shutil
 import subprocess
-import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +33,9 @@ import requests
 import typer
 import yaml
 from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from context import ContextError, require_active_project
 
 APP_NAME = "BrebesKab-CSIRT-Tools default.py"
 APP_VERSION = "1.0.3"
@@ -45,13 +47,22 @@ PHASE_NAME = "04 Web Server Configuration"
 DEFAULT_TIMEOUT = 15
 MAX_BODY_BYTES = 65536
 REQUEST_USER_AGENT = f"BrebesKab-CSIRT-Tools/{APP_VERSION} Web-Server-Default"
-OBSERVED_IP = "36.94.238.158"
 
-HOST_VARIANTS = (
-    ("authorized", "", "normal"),
-    ("unknown", "unknown.invalid", "unknown-host"),
-    ("ip", OBSERVED_IP, "ip-host"),
-)
+
+def build_host_variants(context: dict[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    """
+    Build the Host-header variants to probe, derived entirely from the
+    active project's own context (hostname + observed IP) rather than
+    hardcoded values. Previously "ip" was a module-level constant
+    ("36.94.238.158") left over from a different engagement, which meant
+    every probe against the "ip" variant was silently sent against a
+    stale, unrelated IP instead of this project's actual target.
+    """
+    return (
+        ("authorized", context["hostname"], "normal"),
+        ("unknown", "unknown.invalid", "unknown-host"),
+        ("ip", context["observed_ip"], "ip-host"),
+    )
 
 # A difference between the authorized Host and an alternate Host is an
 # observation that requires assessment. It is not automatically a vulnerability.
@@ -118,15 +129,25 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def discover_project_id(repo_root: Path) -> str:
-    path = repo_root / ".runtime" / "active-project.yaml"
-    data = load_yaml(path) if path.is_file() else {}
-    project_id = data.get("project_id")
-    if not isinstance(project_id, str) or re.fullmatch(r"PENTEST-[0-9]{4}-[0-9]{3}", project_id) is None:
-        print(f"[FAIL] Project aktif belum tersedia atau tidak valid: {path}")
-        print("Pilih project dengan: python scripts/project.py use <PROJECT-ID>")
+def discover_active_context() -> Any:
+    """
+    Resolve the active project via the shared context.py module -- the
+    same canonical, validated source (.runtime/active-project.yaml) used
+    by the other BrebesKab-CSIRT-Tools scripts -- instead of this
+    module's own separate, looser regex-only check.
+    """
+    try:
+        return require_active_project()
+    except ContextError as exc:
+        print(f"[FAIL] {exc}")
         raise typer.Exit(code=1)
-    return project_id
+
+
+def discover_project_id(repo_root: Path) -> str:
+    # repo_root is accepted for call-site compatibility; the active
+    # project is always resolved from .runtime/active-project.yaml via
+    # context.py, which is itself anchored to the repo root.
+    return discover_active_context().project_id
 
 
 def project_dir(repo_root: Path, project_id: str) -> Path:
@@ -178,6 +199,32 @@ def extract_hostname(raw_value: str) -> str:
         return host
 
     return value.strip("/")
+
+
+def resolve_observed_ip(sources: dict[str, Path]) -> str:
+    """
+    Resolve the target IP address to use for the "ip" Host-header
+    variant from this project's own evidence (03-infrastructure/
+    service/service.yaml), instead of a hardcoded module constant that
+    can silently carry a stale IP left over from an earlier, unrelated
+    engagement.
+    """
+    try:
+        service_data = load_yaml(sources["service"])
+    except FileNotFoundError:
+        service_data = {}
+
+    service_block = service_data.get("service", service_data)
+    if isinstance(service_block, dict):
+        ip = str(service_block.get("target_ip") or "").strip()
+        if ip:
+            return ip
+
+    raise ValueError(
+        "Target IP belum tersedia. Jalankan "
+        "scripts/infrastructure/service.py enumerate terlebih dahulu "
+        "agar target_ip tercatat di service.yaml."
+    )
 
 
 def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
@@ -250,13 +297,19 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     else:
         target_url = f"https://{hostname}/"
 
+    active = discover_active_context()
+    observed_ip = resolve_observed_ip(sources)
+
     return {
         "hostname": hostname,
         "target_url": target_url,
         "authorized_ports": ports,
         "probe_ports": supported_ports,
         "scope_id": scope_id,
-        "observed_ip": OBSERVED_IP,
+        "observed_ip": observed_ip,
+        "application": active.application,
+        "environment": active.environment,
+        "assessment_type": active.assessment_type,
         "sources": sources,
     }
 
@@ -305,11 +358,11 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
         },
         "status": "initialized",
         "target": {
-            "application": "Bangsaku",
+            "application": context["application"],
             "hostname": context["hostname"],
             "url": context["target_url"],
-            "environment": "Production",
-            "assessment_type": "Grey Box",
+            "environment": context["environment"],
+            "assessment_type": context["assessment_type"],
             "observed_ip": context["observed_ip"],
             "authorized_ports": context["authorized_ports"],
             "probe_ports": context["probe_ports"],
@@ -325,12 +378,8 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
             "http_probe": "Python requests GET with redirects disabled",
             "corroboration": "curl optional independent Host-header corroboration",
             "host_variants": [
-                {
-                    "id": item_id,
-                    "value": context["hostname"] if item_id == "authorized" else value,
-                    "role": role,
-                }
-                for item_id, value, role in HOST_VARIANTS
+                {"id": item_id, "value": value, "role": role}
+                for item_id, value, role in build_host_variants(context)
             ],
             "https_sni": context["hostname"],
             "allow_redirects": False,
@@ -365,7 +414,7 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
         "probe": {
             "host_variants": [
                 {"id": item_id, "value": value, "role": role}
-                for item_id, value, role in HOST_VARIANTS
+                for item_id, value, role in build_host_variants(context)
             ],
             "ports": context["probe_ports"],
             "schemes": [
@@ -948,12 +997,12 @@ def analyze_cmd() -> None:
 
     for port in context["probe_ports"]:
         scheme = "https" if port == 443 else "http"
-        for variant_id, host_value, role in HOST_VARIANTS:
+        for variant_id, host_value, role in build_host_variants(context):
             result = probe(
                 scheme=scheme,
                 port=port,
                 hostname=context["hostname"],
-                host_value=host_value if variant_id != "authorized" else context["hostname"],
+                host_value=host_value,
                 variant_id=variant_id,
                 variant_role=role,
             )
@@ -1058,12 +1107,8 @@ def analyze_cmd() -> None:
     artifact["status"] = "completed" if not probe_errors else "partial"
     artifact["probe"] = {
         "host_variants": [
-            {
-                "id": item_id,
-                "value": context["hostname"] if item_id == "authorized" else value,
-                "role": role,
-            }
-            for item_id, value, role in HOST_VARIANTS
+            {"id": item_id, "value": value, "role": role}
+            for item_id, value, role in build_host_variants(context)
         ],
         "ports": context["probe_ports"],
         "schemes": [
