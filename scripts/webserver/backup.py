@@ -27,6 +27,7 @@ Commands:
     python backup.py analyze --discover
     python backup.py list
     python backup.py show
+    python backup.py refresh-baselines
     python backup.py verify
 
 Optional discovery:
@@ -69,7 +70,7 @@ except ImportError:
 
 
 APP_NAME = "BrebesKab-CSIRT-Tools"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-004"
 CHECKLIST_NAME = "Backup File Exposure"
@@ -1272,76 +1273,50 @@ def summarize_probes(probes: List[Dict[str, Any]]) -> Dict[str, Any]:
     return counts
 
 
-def update_cve_candidates(
-    artifact: Dict[str, Any],
-    project_root: Path,
-) -> None:
-    version_path = locate_version_artifact(project_root)
-
-    if not version_path:
-        artifact["cve_correlation"] = {
-            "source": None,
-            "status": "not-available",
-            "candidate_count": 0,
-            "requires_validation": False,
-            "candidates": [],
-            "triage_note": (
-                "04-001 version/CPE artifact tidak tersedia; "
-                "tidak ada CVE candidate yang diwariskan."
-            ),
-        }
-        return
-
-    relative_version = str(
-        version_path.relative_to(project_root)
-    ).replace("\\", "/")
-
+def read_baseline(path, project_id, expected):
+    if path is None:
+        return "unknown", None
     try:
-        version_data = load_yaml(version_path)
+        source = load_yaml(path)
     except Exception:
-        artifact["cve_correlation"] = {
-            "source": relative_version,
-            "status": "read-error",
-            "candidate_count": 0,
-            "requires_validation": False,
-            "candidates": [],
-            "triage_note": (
-                "04-001 version/CPE artifact gagal dibaca; "
-                "CVE correlation tidak dapat diwariskan."
-            ),
-        }
-        return
+        return "read-error", None
+    checklist = source.get("checklist")
+    if (not isinstance(checklist, dict)
+            or source.get("project_id") != project_id
+            or checklist.get("id") != expected):
+        return "invalid-source", None
+    root = source.get("status")
+    nested = checklist.get("status")
+    if root is not None and nested is not None and root != nested:
+        return "conflicting-status", None
+    status = root if root is not None else nested
+    return ("completed" if status == "completed" else "unknown"), source
 
-    candidates: List[Dict[str, Any]] = []
 
-    # Canonical 04-001 schema.
-    correlation = version_data.get("cve_correlation")
-    if isinstance(correlation, dict):
-        raw = correlation.get("candidates", [])
-        if isinstance(raw, list):
-            candidates = [item for item in raw if isinstance(item, dict)]
-
-    # Backward compatibility with the already-generated 04-001 artifact.
-    if not candidates:
-        legacy = version_data.get("cve", {})
-        if isinstance(legacy, dict):
-            raw = legacy.get("candidates", [])
-            if isinstance(raw, list):
-                candidates = [item for item in raw if isinstance(item, dict)]
-
-    requires_validation = bool(candidates)
-
+def update_cve_candidates(artifact, project_root):
+    path = locate_version_artifact(project_root)
+    status, source = read_baseline(path, artifact.get("project_id"), "04-001")
+    candidates = []
+    correlation_status = "not-available" if path is None else status
+    if status == "completed" and source is not None:
+        correlation = source.get("cve_correlation", source.get("cve"))
+        if isinstance(correlation, dict):
+            raw = correlation.get("candidates", [])
+            if isinstance(raw, list) and all(isinstance(x, dict) for x in raw):
+                candidates = raw
+                value = correlation.get("status")
+                correlation_status = value if isinstance(value, str) and value else "unknown"
+            else:
+                correlation_status = "invalid-source"
+        else:
+            correlation_status = "not-available"
     artifact["cve_correlation"] = {
-        "source": relative_version,
-        "status": "completed",
+        "source": path.relative_to(project_root).as_posix() if path else None,
+        "status": correlation_status,
         "candidate_count": len(candidates),
-        "requires_validation": requires_validation,
+        "requires_validation": bool(candidates),
         "candidates": candidates,
-        "triage_note": (
-            "CVE candidates are inherited supporting evidence only; "
-            "candidate presence does not establish applicability, "
-            "exploitability, or a vulnerability finding."
-        ),
+        "triage_note": "CVE candidates are supporting evidence only; no automatic vulnerability finding.",
     }
 
 
@@ -1354,18 +1329,34 @@ def refresh_baselines(artifact, project_root):
         reference = path.relative_to(project_root).as_posix() if path else None
         artifact["baseline"][field] = reference
         artifact["supporting_evidence"][field] = reference
-        status = "unknown"
-        if path:
-            try:
-                source = load_yaml(path)
-                checklist = source.get("checklist", {})
-                if (source.get("project_id") == artifact.get("project_id")
-                        and checklist.get("id") == expected
-                        and checklist.get("status") == "completed"):
-                    status = "completed"
-            except (OSError, ValueError, AttributeError):
-                pass
+        status, _ = read_baseline(path, artifact.get("project_id"), expected)
         artifact["source_status"][key] = status
+    update_cve_candidates(artifact, project_root)
+
+
+def command_refresh_baselines(project_root):
+    import tempfile
+    artifact_path, _ = resolve_artifact_paths(project_root)
+    artifact = load_yaml(artifact_path)
+    if (artifact.get("project_id") != project_root.name
+            or artifact.get("checklist", {}).get("id") != CHECKLIST_ID):
+        raise ValueError("Artifact bukan 04-004 project aktif.")
+    refresh_baselines(artifact, project_root)
+    artifact["tool"]["version"] = APP_VERSION
+    artifact["updated_at"] = utc_now()
+    fd, name = tempfile.mkstemp(dir=artifact_path.parent, suffix=".tmp")
+    os.close(fd)
+    temp = Path(name)
+    try:
+        save_yaml(temp, artifact)
+        os.replace(temp, artifact_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    print("[PASS] Metadata baseline diperbarui offline.")
+    print(f"VERSION SOURCE : {artifact['source_status']['version']}")
+    print(f"ERRORS SOURCE  : {artifact['source_status']['errors']}")
+    print(f"CVE STATUS     : {artifact['cve_correlation']['status']}")
+    return 0
 
 
 def command_version() -> int:
@@ -1622,7 +1613,6 @@ def command_analyze(
         ),
     }
 
-    update_cve_candidates(artifact, project_root)
     refresh_baselines(artifact, project_root)
     artifact["checklist"]["status"] = "completed"
     artifact["assessment"]["result"] = artifact["assessment"]["classification"]
@@ -1970,10 +1960,10 @@ def command_verify(project_root: Path) -> int:
     if source_status.get("recon_directory") != "available":
         errors.append("source_status.recon_directory harus available.")
 
-    if source_status.get("version") not in {"completed", "unknown"}:
+    if source_status.get("version") not in {"completed", "unknown", "read-error", "invalid-source", "conflicting-status"}:
         errors.append("source_status.version tidak valid.")
 
-    if source_status.get("errors") not in {"completed", "unknown"}:
+    if source_status.get("errors") not in {"completed", "unknown", "read-error", "invalid-source", "conflicting-status"}:
         errors.append("source_status.errors tidak valid.")
 
     probe_config = artifact.get("probe", {})
@@ -2071,8 +2061,8 @@ def command_verify(project_root: Path) -> int:
     if cve.get("candidate_count") != len(cve.get("candidates", [])):
         errors.append("cve_correlation.candidate_count tidak konsisten.")
 
-    if cve.get("candidate_count", 0) > 0 and cve.get("status") != "completed":
-        errors.append("cve_correlation.status harus completed saat ada candidate.")
+    if cve.get("requires_validation") is not bool(cve.get("candidates")):
+        errors.append("cve_correlation.requires_validation tidak konsisten.")
 
     evidence_file = evidence_dir / "backup-probes.json"
     if not evidence_file.is_file():
@@ -2170,6 +2160,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("list", help="List stored observations.")
     subparsers.add_parser("show", help="Show assessment details.")
     subparsers.add_parser("seal-evidence", help="Record SHA-256 for consistent legacy evidence offline.")
+    subparsers.add_parser("refresh-baselines", help="Refresh baseline metadata offline.")
     subparsers.add_parser("verify", help="Validate artifact and evidence integrity.")
 
     analyze = subparsers.add_parser("analyze", help="Run the existing controlled assessment.")
@@ -2226,6 +2217,9 @@ def main() -> int:
 
         if args.command == "seal-evidence":
             return command_seal_evidence(project_root)
+
+        if args.command == "refresh-baselines":
+            return command_refresh_baselines(project_root)
 
         if args.command == "verify":
             return command_verify(project_root)
