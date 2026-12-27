@@ -163,24 +163,14 @@ def discover_repo_root() -> Path:
 
 
 def discover_project_id(repo_root: Path) -> str:
-    network_path = repo_root / "projects"
-    candidates = list(network_path.glob("*/02-reconnaissance/network/network.yaml"))
-    if len(candidates) == 1:
-        data = load_yaml(candidates[0])
-        project_id = str(data.get("project_id") or data.get("network", {}).get("project_id") or "").strip()
-        if project_id:
-            return project_id
-
-    active_candidates = list(network_path.glob("*/active-project.yaml"))
-    if len(active_candidates) == 1:
-        data = load_yaml(active_candidates[0])
-        project_id = str(data.get("project_id") or "").strip()
-        if project_id:
-            return project_id
-
-    if candidates:
-        return candidates[0].parts[-4]
-    raise RuntimeError("Tidak dapat menemukan active project di projects/.")
+    path = repo_root / ".runtime" / "active-project.yaml"
+    data = load_yaml(path) if path.is_file() else {}
+    project_id = data.get("project_id")
+    if not isinstance(project_id, str) or re.fullmatch(r"PENTEST-[0-9]{4}-[0-9]{3}", project_id) is None:
+        print(f"[FAIL] Project aktif belum tersedia atau tidak valid: {path}")
+        print("Pilih project dengan: python scripts/project.py use <PROJECT-ID>")
+        raise typer.Exit(code=1)
+    return project_id
 
 
 def project_root(repo_root: Path, project_id: str) -> Path:
@@ -1440,6 +1430,7 @@ def status_cmd() -> None:
 
         if not path.exists():
             print(f"[ERROR] Artifact belum ada: {path}", file=sys.stderr)
+            print("Jalankan terlebih dahulu: python scripts/webserver/version.py init", file=sys.stderr)
             raise typer.Exit(code=1)
 
         data = load_yaml(path)
