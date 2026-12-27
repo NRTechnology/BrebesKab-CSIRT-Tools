@@ -24,6 +24,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any
 import requests
 import typer
 import yaml
+from urllib.parse import urlparse
 
 APP_NAME = "BrebesKab-CSIRT-Tools default.py"
 APP_VERSION = "1.0.3"
@@ -117,30 +119,14 @@ def sha256_bytes(value: bytes) -> str:
 
 
 def discover_project_id(repo_root: Path) -> str:
-    candidates = list(
-        (repo_root / "projects").glob("*/02-reconnaissance/network/network.yaml")
-    )
-    if len(candidates) == 1:
-        data = load_yaml(candidates[0])
-        value = str(
-            data.get("project_id")
-            or data.get("network", {}).get("project_id")
-            or ""
-        ).strip()
-        if value:
-            return value
-
-    active = list((repo_root / "projects").glob("*/active-project.yaml"))
-    if len(active) == 1:
-        data = load_yaml(active[0])
-        value = str(data.get("project_id") or "").strip()
-        if value:
-            return value
-
-    if candidates:
-        return candidates[0].parents[2].name
-
-    raise RuntimeError("Tidak dapat menemukan active project di projects/.")
+    path = repo_root / ".runtime" / "active-project.yaml"
+    data = load_yaml(path) if path.is_file() else {}
+    project_id = data.get("project_id")
+    if not isinstance(project_id, str) or re.fullmatch(r"PENTEST-[0-9]{4}-[0-9]{3}", project_id) is None:
+        print(f"[FAIL] Project aktif belum tersedia atau tidak valid: {path}")
+        print("Pilih project dengan: python scripts/project.py use <PROJECT-ID>")
+        raise typer.Exit(code=1)
+    return project_id
 
 
 def project_dir(repo_root: Path, project_id: str) -> Path:
@@ -171,6 +157,29 @@ def source_paths(repo_root: Path, project_id: str) -> dict[str, Path]:
     }
 
 
+def extract_hostname(raw_value: str) -> str:
+    """
+    Derive a bare hostname (no scheme, no path, no port) from a scope
+    entry's `value`, regardless of whether it was recorded as a bare
+    hostname/IP (scope type "domain"/"ip") or as a full URL (scope type
+    "url"), e.g. "https://bphtb-dev.duckdns.org/". Using `value` verbatim
+    as a hostname is what previously produced double-scheme URLs such as
+    "https://https://bphtb-dev.duckdns.org/".
+    """
+    value = raw_value.strip()
+    if not value:
+        return ""
+
+    candidate = value if "//" in value else f"//{value}"
+    parsed = urlparse(candidate)
+    host = parsed.hostname
+
+    if host:
+        return host
+
+    return value.strip("/")
+
+
 def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     sources = source_paths(repo_root, project_id)
     scope = load_yaml(sources["scope"])
@@ -180,28 +189,51 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     if not isinstance(items, list):
         items = []
 
-    hostname = ""
+    raw_value = ""
+    scope_type = ""
     authorized_ports: list[int] = []
     scope_id = ""
 
+    # Prefer the explicit scope entry IN-001, consistent with the other
+    # 04-web-server-configuration modules (directory.py, version.py).
+    # Fall back to the first entry whose type is a recognized web target
+    # (domain/ip/url) only if IN-001 is not present. Previously this only
+    # ever matched type == "domain", which silently skipped "url" and
+    # "ip" scope entries such as the one actually used by this project.
+    target_item = None
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        if item.get("type") != "domain":
-            continue
-        hostname = str(item.get("value") or "").strip()
-        scope_id = str(item.get("scope_id") or "").strip()
-        raw_ports = item.get("ports", [])
+        if isinstance(item, dict) and str(item.get("scope_id", "")) == "IN-001":
+            target_item = item
+            break
+
+    if target_item is None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type", "")).strip().lower() in ("domain", "ip", "url"):
+                target_item = item
+                break
+
+    if target_item is not None:
+        raw_value = str(target_item.get("value") or "").strip()
+        scope_type = str(target_item.get("type", "")).strip().lower()
+        scope_id = str(target_item.get("scope_id") or "").strip()
+        raw_ports = target_item.get("ports", [])
         if isinstance(raw_ports, list):
             for port in raw_ports:
                 try:
                     authorized_ports.append(int(port))
                 except (TypeError, ValueError):
                     pass
-        break
 
-    if not hostname:
+    if not raw_value:
         raise ValueError("Domain target tidak ditemukan pada scope.")
+
+    hostname = extract_hostname(raw_value)
+    if not hostname:
+        raise ValueError(
+            f"Tidak bisa mengekstrak hostname dari scope value: {raw_value!r}"
+        )
 
     ports = sorted(set(authorized_ports))
     supported_ports = [port for port in (80, 443) if port in ports]
@@ -209,9 +241,18 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     if not supported_ports:
         raise ValueError("Scope tidak memiliki port 80/443 untuk checklist 04-003.")
 
+    # Preserve the scope entry's own URL when it was recorded as a full
+    # URL, instead of always rebuilding "https://<hostname>/" from a
+    # hostname that might itself have been a full URL (the double-scheme
+    # bug).
+    if scope_type == "url" and raw_value.lower().startswith(("http://", "https://")):
+        target_url = raw_value if raw_value.endswith("/") else raw_value + "/"
+    else:
+        target_url = f"https://{hostname}/"
+
     return {
         "hostname": hostname,
-        "target_url": f"https://{hostname}/",
+        "target_url": target_url,
         "authorized_ports": ports,
         "probe_ports": supported_ports,
         "scope_id": scope_id,
