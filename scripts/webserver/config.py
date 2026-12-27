@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - webserver/config.py
 
-Checklist: 4-005 Web server configuration exposure
+Checklist: 04-005 Web server configuration exposure
 
 Boundary
 --------
@@ -30,7 +30,7 @@ import yaml
 APP_NAME = "BrebesKab-CSIRT-Tools config.py"
 APP_VERSION = "1.0.4"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "4-005"
+CHECKLIST_ID = "04-005"
 CHECKLIST_NAME = "Web server configuration exposure"
 PHASE_NAME = "04 Web Server Configuration"
 
@@ -60,7 +60,7 @@ PROBE_PATHS = [
     "/server-info",
 ]
 
-# CVE descriptions/configuration metadata inherited from 4-001 are filtered
+# CVE descriptions/configuration metadata inherited from 04-001 are filtered
 # here so config.py records only configuration-relevant candidates.
 CVE_KEYWORDS = (
     "configuration",
@@ -274,7 +274,7 @@ def source_status(path: Path, block_name: str) -> str:
     Canonical Web Server checklist artifacts keep completion status under
     ``checklist.status``.  The legacy wrapper schema used a named block such
     as ``webserver_version.status``.  Prefer the canonical location so the
-    reader follows the current 4-001 version.yaml without changing probe
+    reader follows the current 04-001 version.yaml without changing probe
     behavior.
     """
     try:
@@ -296,7 +296,7 @@ def source_status(path: Path, block_name: str) -> str:
 
 
 def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]:
-    """Create the canonical 4-005 artifact skeleton.
+    """Create the canonical 04-005 artifact skeleton.
 
     The probe methodology and candidate set remain unchanged. Only the
     artifact layout is normalized so summary.py can consume all Web Server
@@ -364,7 +364,7 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
             "requires_review": 0,
         },
         "cve_correlation": {
-            "source": "4-001 version/CPE evidence",
+            "source": "04-001 version/CPE evidence",
             "status": "not-run",
             "candidate_count": 0,
             "requires_validation": 0,
@@ -396,9 +396,9 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
 
 
 def extract_config_cves(version_data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract configuration-relevant CVE candidates from 4-001.
+    """Extract configuration-relevant CVE candidates from 04-001.
 
-    The canonical 4-001 artifact stores ``cve_correlation`` at the YAML root.
+    The canonical 04-001 artifact stores ``cve_correlation`` at the YAML root.
     Keep a legacy ``webserver_version`` fallback so older artifacts remain
     readable, without changing the existing CVE filtering logic below.
     """
@@ -471,7 +471,7 @@ def extract_config_cves(version_data: dict[str, Any]) -> list[dict[str, Any]]:
                     "finding": False,
                     "nvd_url": cve.get("nvd_url", ""),
                     "correlation_basis": (
-                        "configuration-relevant candidate from 4-001 "
+                        "configuration-relevant candidate from 04-001 "
                         "NVD CPE applicability correlation"
                     ),
                 }
@@ -607,7 +607,7 @@ def version_cmd() -> None:
     print("Mode: controlled HTTP GET only")
     print("Network probes: enabled by analyze")
     print("Artifact: canonical Web Server Configuration schema")
-    print("CVE correlation: inherited configuration-relevant candidates from 4-001")
+    print("CVE correlation: inherited configuration-relevant candidates from 04-001")
     print("Finding creation: disabled")
     print("Report redaction: separate report-generation layer")
 
@@ -790,13 +790,13 @@ def analyze_cmd() -> None:
         ),
     }
     artifact["cve_correlation"] = {
-        "source": "4-001 version/CPE evidence",
+        "source": "04-001 version/CPE evidence",
         "status": "completed" if version_data else "not-available",
         "candidate_count": len(cve_candidates),
         "requires_validation": len(cve_candidates),
         "candidates": cve_candidates,
         "note": (
-            "Only configuration-relevant candidates inherited from 4-001 "
+            "Only configuration-relevant candidates inherited from 04-001 "
             "are recorded. Version/CPE correlation does not prove exploitability "
             "or applicability of configuration prerequisites."
         ),
@@ -913,7 +913,7 @@ def verify_cmd() -> None:
     if not isinstance(checklist, dict):
         errors.append("checklist tidak valid.")
         checklist = {}
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append("checklist ID tidak sesuai.")
     if checklist.get("name") != CHECKLIST_NAME:
         errors.append("checklist name tidak sesuai.")
@@ -950,7 +950,7 @@ def verify_cmd() -> None:
         errors.append("baseline tidak valid.")
     else:
         if not baseline.get("version_4_001"):
-            errors.append("baseline 4-001 tidak tercatat.")
+            errors.append("baseline 04-001 tidak tercatat.")
         if not baseline.get("recon_directory"):
             errors.append("baseline recon directory tidak tercatat.")
 

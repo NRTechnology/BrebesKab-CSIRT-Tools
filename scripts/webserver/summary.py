@@ -4,16 +4,16 @@ BrebesKab-CSIRT-Tools
 Web Server Configuration Summary
 
 Checklist:
-    4-001 Server Version Disclosure
-    4-002 Directory Listing / Indexing
-    4-003 Default Virtual Host / Host Handling
-    4-004 Backup File Exposure
-    4-005 Web Server Configuration
-    4-006 Environment File Exposure
-    4-007 Git Exposure
-    4-008 Debug Exposure
-    4-009 HTTP Methods
-    4-010 Errors / Error Information Disclosure
+    04-001 Server Version Disclosure
+    04-002 Directory Listing / Indexing
+    04-003 Default Virtual Host / Host Handling
+    04-004 Backup File Exposure
+    04-005 Web Server Configuration
+    04-006 Environment File Exposure
+    04-007 Git Exposure
+    04-008 Debug Exposure
+    04-009 HTTP Methods
+    04-010 Errors / Error Information Disclosure
 
 Design:
     - Aggregation only. No network requests or active probes.
@@ -44,19 +44,19 @@ except ImportError:
 
 VERSION = "1.0.1"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "WEB-SERVER-SUMMARY"
+CHECKLIST_ID = "04-011"
 
 CHECKLISTS = [
-    ("4-001", "Server Version Disclosure", "version", "version.yaml"),
-    ("4-002", "Directory Listing / Indexing", "directory", "directory.yaml"),
-    ("4-003", "Default Virtual Host / Host Handling", "default", "default.yaml"),
-    ("4-004", "Backup File Exposure", "backup", "backup.yaml"),
-    ("4-005", "Web Server Configuration", "config", "config.yaml"),
-    ("4-006", "Environment File Exposure", "env", "env.yaml"),
-    ("4-007", "Git Exposure", "git", "git.yaml"),
-    ("4-008", "Debug Exposure", "debug", "debug.yaml"),
-    ("4-009", "HTTP Methods", "methods", "methods.yaml"),
-    ("4-010", "Errors / Error Information Disclosure", "errors", "errors.yaml"),
+    ("04-001", "Server Version Disclosure", "version", "version.yaml"),
+    ("04-002", "Directory Listing / Indexing", "directory", "directory.yaml"),
+    ("04-003", "Default Virtual Host / Host Handling", "default", "default.yaml"),
+    ("04-004", "Backup File Exposure", "backup", "backup.yaml"),
+    ("04-005", "Web Server Configuration", "config", "config.yaml"),
+    ("04-006", "Environment File Exposure", "env", "env.yaml"),
+    ("04-007", "Git Exposure", "git", "git.yaml"),
+    ("04-008", "Debug Exposure", "debug", "debug.yaml"),
+    ("04-009", "HTTP Methods", "methods", "methods.yaml"),
+    ("04-010", "Errors / Error Information Disclosure", "errors", "errors.yaml"),
 ]
 
 STATUS_COMPLETED = {"completed"}
@@ -459,7 +459,7 @@ def command_version() -> int:
     print(f"summary.py v{VERSION}")
     print(f"Schema: {SCHEMA_VERSION}")
     print("Checklist: Web Server Configuration Summary")
-    print("Scope: 4-001 through 4-010")
+    print("Scope: 04-001 through 04-010")
     print("Mode: artifact aggregation only")
     print("Network requests: disabled")
     print("Active project: .runtime/active-project.yaml")
@@ -657,7 +657,7 @@ def command_verify() -> int:
     if data.get("summary_version") != VERSION:
         errors.append("summary_version tidak sesuai.")
 
-    if data.get("checklist_id") != CHECKLIST_ID:
+    if data.get("checklist_id") not in {CHECKLIST_ID, "WEB-SERVER-SUMMARY"}:
         errors.append("checklist_id tidak sesuai.")
 
     if data.get("project_id") != project_root.name:
@@ -678,7 +678,8 @@ def command_verify() -> int:
         if isinstance(item, dict)
     ]
 
-    if actual_ids != expected_ids:
+    legacy_ids = [item[1:] for item in expected_ids]
+    if actual_ids not in (expected_ids, legacy_ids):
         errors.append(
             f"urutan/ID checklist tidak sesuai: expected={expected_ids}, actual={actual_ids}"
         )

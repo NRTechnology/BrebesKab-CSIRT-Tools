@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - webserver/version.py
 
-Checklist: 4-001 Server version disclosure
+Checklist: 04-001 Server version disclosure
 
 Purpose
 -------
@@ -46,7 +46,7 @@ from urllib3.exceptions import InsecureRequestWarning
 APP_NAME = "BrebesKab-CSIRT-Tools version.py"
 APP_VERSION = "1.0.6"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "4-001"
+CHECKLIST_ID = "04-001"
 CHECKLIST_NAME = "Server version disclosure"
 PHASE_NAME = "04 Web Server Configuration"
 NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -1078,7 +1078,7 @@ def build_unique_disclosed_versions(version_disclosures: list[dict[str, Any]]) -
 def initial_artifact(context: dict[str, Any]) -> dict[str, Any]:
     """Build the canonical Web Server artifact structure.
 
-    This is the reference schema for checklist 4-001.  The assessment logic,
+    This is the reference schema for checklist 04-001.  The assessment logic,
     evidence fields, and CVE correlation data are intentionally preserved;
     only the YAML envelope is standardized so downstream checklists can consume
     artifacts consistently without checklist-specific wrapper keys.
@@ -1419,7 +1419,7 @@ def analyze_cmd(
         print(f"HOSTNAME                 : {ws['target']['hostname']}")
         print(f"DISCLOSURE OBSERVATIONS : {ws['assessment'].get('disclosure_observations', 0)}")
         print(f"UNIQUE VERSIONS         : {ws['assessment']['disclosed_versions']}")
-        print(f"4-001 RESULT             : {ws['assessment']['result']}")
+        print(f"04-001 RESULT             : {ws['assessment']['result']}")
         print(f"CVE CANDIDATES           : {ws['assessment']['cve_candidates']}")
         print(f"REQUIRES REVIEW          : {int(bool(ws['assessment']['requires_review']))}")
         print(f"CVE STATUS               : {ws['cve_correlation']['status']}")
@@ -1451,7 +1451,7 @@ def status_cmd() -> None:
         print(f"PROJECT ID        : {project_id}")
         print(f"STATUS             : {ws.get('status', 'unknown')}")
         print(f"TARGET             : {ws.get('target', {}).get('hostname', '')}")
-        print(f"4-001 RESULT       : {assessment.get('result', 'not-analyzed')}")
+        print(f"04-001 RESULT       : {assessment.get('result', 'not-analyzed')}")
         print(f"OBSERVED           : {assessment.get('disclosure_observations', 0)}")
         print(f"VERSIONS           : {assessment.get('disclosed_versions', 0)}")
         print(f"CVE CANDIDATES     : {assessment.get('cve_candidates', 0)}")
@@ -1497,7 +1497,7 @@ def verify_cmd() -> None:
             errors.append("project_id tidak konsisten.")
         if ws.get("status") != "completed":
             errors.append(f"Status harus completed, sekarang {ws.get('status')!r}.")
-        if ws.get("checklist", {}).get("id") != CHECKLIST_ID:
+        if ws.get("checklist", {}).get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
             errors.append("Checklist ID tidak sesuai.")
         if not ws.get("target", {}).get("hostname"):
             errors.append("Hostname tidak tersedia.")
@@ -1535,7 +1535,7 @@ def verify_cmd() -> None:
         print(f"[PASS] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
         print(f"[PASS] Status    : {ws.get('status')}")
         print(f"[PASS] Target    : {ws.get('target', {}).get('hostname', '')}")
-        print(f"[PASS] 4-001     : {assessment.get('result')}")
+        print(f"[PASS] 04-001     : {assessment.get('result')}")
         print(f"[PASS] Observed  : {assessment.get('disclosure_observations', 0)} disclosure observation(s)")
         print(f"[PASS] Versions  : {assessment.get('disclosed_versions', 0)} unique product/version(s)")
         print(f"[PASS] CVE       : {assessment.get('cve_candidates', 0)} candidate(s)")

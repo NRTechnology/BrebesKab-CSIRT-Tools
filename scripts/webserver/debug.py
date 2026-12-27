@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 BrebesKab-CSIRT-Tools
-Web Server Assessment - 4-008 Debug Exposure
+Web Server Assessment - 04-008 Debug Exposure
 
 Version : 1.0.0
 Schema  : 1.0
@@ -13,8 +13,8 @@ Controlled assessment for production debug exposure.
 Design:
 - Uses authorized project scope as target authority.
 - Uses Recon directory.yaml as endpoint source; no discovery/brute force.
-- Correlates prior 4-010 error evidence as supporting evidence only.
-- Correlates CVE candidates from 4-001 version.yaml as heuristic evidence only.
+- Correlates prior 04-010 error evidence as supporting evidence only.
+- Correlates CVE candidates from 04-001 version.yaml as heuristic evidence only.
 - Tests HTTP and HTTPS separately.
 - GET and HEAD only.
 - Does not follow redirects.
@@ -43,7 +43,7 @@ import yaml
 APP_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-008"
+CHECKLIST_ID = "04-008"
 CHECKLIST_NAME = "Debug Exposure"
 
 METHODS = ["GET", "HEAD"]
@@ -68,7 +68,7 @@ ERRORS_ARTIFACT_REL = (
     Path("04-web-server-configuration") / "errors" / "errors.yaml"
 )
 
-USER_AGENT = "BrebesKab-CSIRT-Tools/4-008"
+USER_AGENT = "BrebesKab-CSIRT-Tools/04-008"
 
 DEFAULT_HEADERS = {
     "User-Agent": USER_AGENT,
@@ -304,7 +304,7 @@ def choose_primary_scope(
 
     if not target["ports"]:
         raise ValueError(
-            "Scope target tidak memiliki port 80/443 untuk checklist 4-008."
+            "Scope target tidak memiliki port 80/443 untuk checklist 04-008."
         )
 
     return target
@@ -415,7 +415,7 @@ def build_candidates(
 
 def load_prior_debug_paths() -> List[str]:
     """
-    Read 4-010 only as supporting correlation.
+    Read 04-010 only as supporting correlation.
 
     It does not expand the authoritative Recon endpoint source.
     """
@@ -464,9 +464,9 @@ def load_prior_debug_paths() -> List[str]:
 
 def load_version_cves() -> List[Dict[str, Any]]:
     """
-    Load heuristic CVE correlation from the canonical 4-001 artifact.
+    Load heuristic CVE correlation from the canonical 04-001 artifact.
 
-    Canonical 4-001 structure:
+    Canonical 04-001 structure:
         cve_correlation:
           products:
             - product: ...
@@ -501,7 +501,7 @@ def load_version_cves() -> List[Dict[str, Any]]:
     if not isinstance(correlation, dict):
         correlation = {}
 
-    # Canonical 4-001 source:
+    # Canonical 04-001 source:
     # cve_correlation.products[*].cves[*]
     raw_candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
@@ -640,12 +640,12 @@ def load_version_cves() -> List[Dict[str, Any]]:
             "source": str(path),
             "correlation": (
                 "debug/error-related keyword correlation from canonical "
-                "4-001 cve_correlation.products[].cves"
+                "04-001 cve_correlation.products[].cves"
             ),
             "classification": "cve-candidate",
         }
 
-        # Keep useful source context from canonical 4-001 without changing
+        # Keep useful source context from canonical 04-001 without changing
         # the existing probe or assessment behavior.
         if product_context.get("product"):
             selected_item["product"] = product_context["product"]
@@ -1111,8 +1111,8 @@ def initialize_artifact() -> int:
             "endpoint_source_path": str(recon_path),
             "recon_paths": len(recon_results),
             "selected_candidates": len(candidates),
-            "supporting_evidence": "4-010 errors.yaml",
-            "cve_source": "4-001 version.yaml",
+            "supporting_evidence": "04-010 errors.yaml",
+            "cve_source": "04-001 version.yaml",
             "methods": METHODS,
             "http_https_separate": True,
             "redirect_following": False,
@@ -1173,7 +1173,7 @@ def initialize_artifact() -> int:
             "other": 0,
         },
         "cve_correlation": {
-            "source": "4-001 version.yaml",
+            "source": "04-001 version.yaml",
             "source_path": str(version_path),
             "candidate_count": 0,
             "candidates": [],
@@ -1212,7 +1212,7 @@ def initialize_artifact() -> int:
             "No redirect following is performed.",
             "No mutation payload is intentionally sent.",
             "No brute-force directory discovery is performed.",
-            "4-010 evidence is supporting correlation only.",
+            "04-010 evidence is supporting correlation only.",
             "CVE correlation is heuristic candidate evidence only.",
             "Raw evidence is retained for auditability.",
         ],
@@ -1229,7 +1229,7 @@ def initialize_artifact() -> int:
     print(f"METHODS         : {', '.join(METHODS)}")
     print(f"RECON PATHS     : {len(recon_results)}")
     print(f"CANDIDATES      : {len(candidates)}")
-    print(f"4-010 CORRELATION: {len(prior_paths)} path(s)")
+    print(f"04-010 CORRELATION: {len(prior_paths)} path(s)")
     print(f"SOURCE          : {recon_path}")
     print(f"FILE            : {artifact_path()}")
 
@@ -1320,8 +1320,8 @@ def analyze() -> int:
             "endpoint_source_path": str(recon_path),
             "recon_paths": len(recon_results),
             "selected_candidates": len(candidates),
-            "supporting_evidence": "4-010 errors.yaml",
-            "cve_source": "4-001 version.yaml",
+            "supporting_evidence": "04-010 errors.yaml",
+            "cve_source": "04-001 version.yaml",
             "methods": METHODS,
             "http_https_separate": True,
             "redirect_following": False,
@@ -1372,7 +1372,7 @@ def analyze() -> int:
         },
         "summary": summary,
         "cve_correlation": {
-            "source": "4-001 version.yaml",
+            "source": "04-001 version.yaml",
             "source_path": str(version_path),
             "candidate_count": len(cves),
             "candidates": cves,
@@ -1404,7 +1404,7 @@ def analyze() -> int:
             "No redirect following is performed.",
             "No mutation payload is intentionally sent.",
             "No brute-force directory discovery is performed.",
-            "4-010 evidence is supporting correlation only.",
+            "04-010 evidence is supporting correlation only.",
             "CVE correlation is heuristic candidate evidence only.",
             "Raw evidence is retained for auditability.",
         ],
@@ -1541,7 +1541,7 @@ def list_results() -> int:
     prior = data.get("evidence", {}).get("supporting_4_010", {})
     if isinstance(prior, dict):
         print()
-        print("4-010 CORRELATION")
+        print("04-010 CORRELATION")
         print("-" * 115)
         print(
             f"paths           : "
@@ -1584,7 +1584,7 @@ def verify() -> int:
         errors.append("checklist bukan mapping")
         checklist = {}
 
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append(f"checklist.id harus {CHECKLIST_ID}")
     if checklist.get("name") != CHECKLIST_NAME:
         errors.append("checklist.name tidak sesuai")
@@ -1916,8 +1916,8 @@ def show_version() -> int:
     for method in METHODS:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml")
-    print("Supporting evidence: 4-010 errors.yaml")
-    print("CVE source: 4-001 version.yaml")
+    print("Supporting evidence: 04-010 errors.yaml")
+    print("CVE source: 04-001 version.yaml")
     print("Redirect following: disabled")
     print("Mutation payload: none")
     print("Discovery/brute force: disabled")
@@ -1930,7 +1930,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "BrebesKab-CSIRT-Tools - "
-            "4-008 Debug Exposure"
+            "04-008 Debug Exposure"
         )
     )
 

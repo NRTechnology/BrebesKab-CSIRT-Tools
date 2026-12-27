@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 git.py - Git Repository / Metadata Exposure
-Checklist: 4-007
+Checklist: 04-007
 Project: BrebesKab-CSIRT-Tools
 
 Purpose
@@ -19,7 +19,7 @@ This script:
 - Does not clone, reconstruct, or recursively download a Git repository.
 - Classifies responses using HTTP behavior and conservative Git metadata
   indicators, not status code alone.
-- Uses 4-001 version.yaml as supporting CVE/version evidence. It does not
+- Uses 04-001 version.yaml as supporting CVE/version evidence. It does not
   turn a server version match into a Git exposure finding.
 - Keeps raw probe evidence intact for later audit/report processing.
 
@@ -58,7 +58,7 @@ APP_NAME = "BrebesKab-CSIRT-Tools"
 APP_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-007"
+CHECKLIST_ID = "04-007"
 CHECKLIST_NAME = "Git Exposure"
 
 METHODS = ("GET", "HEAD")
@@ -956,7 +956,7 @@ def build_cve_correlation(
     """
     Git exposure is not automatically a CVE.
 
-    We inspect the 4-001 artifact only to retain traceability to the
+    We inspect the 04-001 artifact only to retain traceability to the
     established product/version evidence. No CVE is assigned to a Git
     exposure unless a direct, target-specific correlation is established.
     Therefore this checklist starts with zero CVE candidates.
@@ -990,7 +990,7 @@ def build_cve_correlation(
         "candidates": [],
         "assessment_note": (
             "Tidak ada CVE yang dikaitkan otomatis dengan Git exposure. "
-            "CVE/version evidence dari 4-001 hanya digunakan sebagai "
+            "CVE/version evidence dari 04-001 hanya digunakan sebagai "
             "supporting traceability; version match bukan vulnerability."
         ),
     }
@@ -1170,7 +1170,7 @@ def build_artifact(
         "notes": [
             "Git exposure is not automatically mapped to a CVE.",
             (
-                "4-001 version evidence is supporting traceability only; "
+                "04-001 version evidence is supporting traceability only; "
                 "version match is not a vulnerability finding."
             ),
             "Repository cloning and recursive object retrieval are disabled.",
@@ -1190,8 +1190,8 @@ def print_version() -> None:
     for method in METHODS:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml + bounded Git candidates")
-    print("Supporting evidence: 4-010 errors.yaml")
-    print("CVE source: 4-001 version.yaml")
+    print("Supporting evidence: 04-010 errors.yaml")
+    print("CVE source: 04-001 version.yaml")
     print("Redirect following: disabled")
     print("Mutation payload: none")
     print("Discovery/brute force: disabled")
@@ -1314,7 +1314,7 @@ def command_init(root: Path) -> int:
             "candidates": [],
             "assessment_note": (
                 "Tidak ada CVE yang dikaitkan otomatis dengan Git exposure. "
-                "CVE/version evidence dari 4-001 hanya digunakan sebagai "
+                "CVE/version evidence dari 04-001 hanya digunakan sebagai "
                 "supporting traceability; version match bukan vulnerability."
             ),
         },
@@ -1617,7 +1617,7 @@ def command_verify(root: Path) -> int:
         checklist = {}
         errors.append("checklist harus berupa object.")
 
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append("checklist.id tidak sesuai.")
 
     if checklist.get("phase") != "04 Web Server Configuration":
@@ -1880,7 +1880,7 @@ def command_verify(root: Path) -> int:
 
     if cve.get("candidate_count") != 0:
         errors.append(
-            "4-007 tidak boleh membuat CVE candidate otomatis."
+            "04-007 tidak boleh membuat CVE candidate otomatis."
         )
 
     if artifact.get("project_id") != project_id:
@@ -1941,7 +1941,7 @@ def command_verify(root: Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "4-007 Git Exposure - controlled Git metadata exposure "
+            "04-007 Git Exposure - controlled Git metadata exposure "
             "assessment."
         )
     )

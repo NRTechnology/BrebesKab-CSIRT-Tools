@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 BrebesKab-CSIRT-Tools
-Web Server Configuration - Checklist 4-002
+Web Server Configuration - Checklist 04-002
 Directory listing / directory indexing exposure
 
 Design:
@@ -10,7 +10,7 @@ Design:
 - Selects directory-like paths from the Recon artifact.
 - Performs controlled HTTP/HTTPS GET requests against the authorized hostname.
 - Detects directory-index/listing indicators.
-- Correlates relevant CVE candidates inherited from Web Server 4-001.
+- Correlates relevant CVE candidates inherited from Web Server 04-001.
 - Never turns version/CVE correlation into an automatic finding.
 - Raw evidence is retained; report-generation is responsible for redaction.
 
@@ -45,7 +45,7 @@ import yaml
 APP_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-002"
+CHECKLIST_ID = "04-002"
 CHECKLIST_NAME = "Directory listing / directory indexing exposure"
 PHASE_NAME = "04 Web Server Configuration"
 
@@ -53,7 +53,7 @@ PROJECT_ID = "PENTEST-2026-002"
 
 REQUEST_TIMEOUT = 15
 MAX_BODY_BYTES = 65536
-USER_AGENT = "BrebesKab-CSIRT-Tools/4-002"
+USER_AGENT = "BrebesKab-CSIRT-Tools/04-002"
 
 INDEX_MARKERS = (
     r"<title>\s*index of\b",
@@ -558,7 +558,7 @@ def load_version_cves() -> tuple[list[dict[str, Any]], str]:
                 "nvd_url": item.get("nvd_url", ""),
                 "correlation_basis": (
                     "directory/index-related candidate inherited from "
-                    "4-001 NVD CPE applicability correlation"
+                    "04-001 NVD CPE applicability correlation"
                 ),
             }
             candidates.append(candidate)
@@ -567,7 +567,7 @@ def load_version_cves() -> tuple[list[dict[str, Any]], str]:
 
 
 def initialize_artifact() -> dict[str, Any]:
-    """Create the canonical Web Server 4-002 artifact envelope."""
+    """Create the canonical Web Server 04-002 artifact envelope."""
     scope = get_scope_context()
     recon_path = recon_directory_path()
     return {
@@ -605,7 +605,7 @@ def initialize_artifact() -> dict[str, Any]:
             "brute_force": False,
             "exploitation": False,
             "automatic_finding": False,
-            "cve_correlation": "Inherited directory/index-related candidates from 4-001",
+            "cve_correlation": "Inherited directory/index-related candidates from 04-001",
         },
         "baseline": {
             "recon_directory": relative_to_repo(recon_path),
@@ -628,7 +628,7 @@ def initialize_artifact() -> dict[str, Any]:
         },
         "results": [],
         "cve_correlation": {
-            "source": "4-001 version/CPE evidence",
+            "source": "04-001 version/CPE evidence",
             "status": "not-run",
             "candidate_count": 0,
             "requires_validation": 0,
@@ -650,7 +650,7 @@ def initialize_artifact() -> dict[str, Any]:
         "errors": [],
         "notes": [
             "Recon directory.yaml is the authoritative candidate source.",
-            "Gobuster is not executed by Web Server 4-002.",
+            "Gobuster is not executed by Web Server 04-002.",
             "HTTP/HTTPS probes are controlled GET requests only.",
             "HTTP 200 alone does not prove directory listing.",
             "Directory index markers are required before classification as directory-index-observed.",
@@ -681,7 +681,7 @@ def version() -> None:
     print(f"Checklist: {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Schema   : {SCHEMA_VERSION}")
     print("Primary  : Recon-derived directory candidate + controlled HTTP/HTTPS GET")
-    print("Correlate: 4-001 version/CPE evidence for directory/index-related CVEs")
+    print("Correlate: 04-001 version/CPE evidence for directory/index-related CVEs")
     print("Discovery: Recon artifact only; no Gobuster/brute-force execution")
     print("Validate : canonical YAML + raw JSON evidence integrity")
     print("Boundary : no exploitation; CVE match is review evidence only")
@@ -689,7 +689,7 @@ def version() -> None:
 
 @app.command()
 def init() -> None:
-    """Initialize the Web Server 4-002 artifact."""
+    """Initialize the Web Server 04-002 artifact."""
     try:
         artifact = initialize_artifact()
         save_yaml(artifact_path(), artifact)
@@ -859,7 +859,7 @@ def analyze() -> None:
         artifact["probe"]["recon_result_count"] = len(recon_results)
         artifact["results"] = results
         artifact["cve_correlation"] = {
-            "source": "4-001 version/CPE evidence",
+            "source": "04-001 version/CPE evidence",
             "status": cve_status,
             "candidate_count": len(cve_candidates),
             "requires_validation": sum(
@@ -867,7 +867,7 @@ def analyze() -> None:
             ),
             "candidates": cve_candidates,
             "note": (
-                "Only directory/index-related candidates inherited from 4-001 "
+                "Only directory/index-related candidates inherited from 04-001 "
                 "are recorded. Version/CPE correlation does not prove exploitability "
                 "or configuration prerequisites."
             ),
@@ -930,7 +930,7 @@ def status() -> None:
         print(f"PROJECT ID        : {data.get('project_id', '-')}")
         print(f"STATUS             : {data.get('status', '-')}")
         print(f"TARGET             : {data.get('target', {}).get('hostname', '-')}")
-        print(f"4-002 RESULT       : {assessment.get('result', '-')}")
+        print(f"04-002 RESULT       : {assessment.get('result', '-')}")
         print(f"RECON PATHS        : {summary.get('recon_paths', 0)}")
         print(f"CANDIDATES         : {summary.get('selected_candidates', 0)}")
         print(f"PROBES             : {summary.get('probes', 0)}")
@@ -1005,7 +1005,7 @@ def show() -> None:
 
 @app.command()
 def verify() -> None:
-    """Validate Web Server 4-002 canonical artifact and evidence integrity."""
+    """Validate Web Server 04-002 canonical artifact and evidence integrity."""
     try:
         data = load_yaml(artifact_path())
         errors: list[str] = []
@@ -1019,7 +1019,7 @@ def verify() -> None:
         if not isinstance(checklist, dict):
             errors.append("checklist tidak valid.")
         else:
-            if checklist.get("id") != CHECKLIST_ID:
+            if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
                 errors.append("checklist.id tidak sesuai.")
             if checklist.get("name") != CHECKLIST_NAME:
                 errors.append("checklist.name tidak sesuai.")

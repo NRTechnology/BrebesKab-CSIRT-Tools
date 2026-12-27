@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 BrebesKab-CSIRT-Tools
-Web Server Assessment - 4-010 Error Information Disclosure
+Web Server Assessment - 04-010 Error Information Disclosure
 
 Controlled error-response assessment for:
     - 404 Not Found
@@ -16,7 +16,7 @@ Design:
 - Does not send mutation payloads or perform application CRUD operations.
 - Stores raw probe evidence for auditability.
 - Detects common technical-information disclosure indicators in error responses.
-- Correlates CVE candidates from 4-001 version.yaml as heuristic evidence only.
+- Correlates CVE candidates from 04-001 version.yaml as heuristic evidence only.
 - Does not automatically declare a vulnerability from an error response or CVE match.
 
 Commands:
@@ -46,7 +46,7 @@ import yaml
 APP_VERSION = "1.0.1"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-010"
+CHECKLIST_ID = "04-010"
 CHECKLIST_NAME = "Errors / Error Information Disclosure"
 
 METHODS = [
@@ -70,7 +70,7 @@ WEBSERVER_REL = Path("04-web-server-configuration") / "errors"
 ARTIFACT_NAME = "errors.yaml"
 EVIDENCE_NAME = "errors-probes.json"
 
-USER_AGENT = "BrebesKab-CSIRT-Tools/4-010"
+USER_AGENT = "BrebesKab-CSIRT-Tools/04-010"
 
 DEFAULT_HEADERS = {
     "User-Agent": USER_AGENT,
@@ -518,7 +518,7 @@ def build_urls(
 
 
 def load_version_cves() -> List[Dict[str, Any]]:
-    """Load and triage CVE candidates from canonical 4-001 version.yaml.
+    """Load and triage CVE candidates from canonical 04-001 version.yaml.
 
     The authoritative source is:
         cve_correlation.products[].cves[]
@@ -603,7 +603,7 @@ def load_version_cves() -> List[Dict[str, Any]]:
         if version is not None:
             candidate["version"] = version
 
-        # Preserve authoritative CVE metadata from 4-001 where available.
+        # Preserve authoritative CVE metadata from 04-001 where available.
         metadata_keys = (
             "vuln_status",
             "published",
@@ -624,7 +624,7 @@ def load_version_cves() -> List[Dict[str, Any]]:
 
         candidates.append(candidate)
 
-    # Canonical 4-001 source.
+    # Canonical 04-001 source.
     if isinstance(products, list):
         for product_entry in products:
             if not isinstance(product_entry, dict):
@@ -1038,7 +1038,7 @@ def initialize_artifact() -> int:
             "application_crud": False,
             "raw_evidence_retained": True,
             "automatic_finding": False,
-            "cve_correlation": "4-001 version.yaml heuristic candidate evidence only",
+            "cve_correlation": "04-001 version.yaml heuristic candidate evidence only",
         },
         "baseline": {
             "recon_status": recon_status,
@@ -1072,7 +1072,7 @@ def initialize_artifact() -> int:
         "summary": summarize_probes([]),
         "cve_correlation": {
             "source": "04-web-server-configuration/version/version.yaml",
-            "method": "canonical 4-001 cve_correlation.products[].cves[]",
+            "method": "canonical 04-001 cve_correlation.products[].cves[]",
             "candidates": [],
             "candidate_count": 0,
         },
@@ -1217,7 +1217,7 @@ def analyze() -> int:
             "application_crud": False,
             "raw_evidence_retained": True,
             "automatic_finding": False,
-            "cve_correlation": "4-001 version.yaml heuristic candidate evidence only",
+            "cve_correlation": "04-001 version.yaml heuristic candidate evidence only",
         },
         "baseline": {
             "recon_status": recon_status,
@@ -1252,7 +1252,7 @@ def analyze() -> int:
         "summary": summary,
         "cve_correlation": {
             "source": "04-web-server-configuration/version/version.yaml",
-            "method": "canonical 4-001 cve_correlation.products[].cves[]",
+            "method": "canonical 04-001 cve_correlation.products[].cves[]",
             "candidates": cves,
             "candidate_count": len(cves),
         },
@@ -1440,7 +1440,7 @@ def verify() -> int:
         errors.append("checklist bukan mapping")
         checklist = {}
 
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append(f"checklist.id harus {CHECKLIST_ID}")
 
     if checklist.get("status") != "completed":
@@ -1742,7 +1742,7 @@ def show_version() -> int:
     for method in METHODS:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml")
-    print("CVE source: 4-001 version.yaml")
+    print("CVE source: 04-001 version.yaml")
     print("Redirect following: disabled")
     print("Mutation payload: none")
     print("Discovery/brute force: disabled")
@@ -1754,7 +1754,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "BrebesKab-CSIRT-Tools - "
-            "4-010 Error Information Disclosure"
+            "04-010 Error Information Disclosure"
         )
     )
 

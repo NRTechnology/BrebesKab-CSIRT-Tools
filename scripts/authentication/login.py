@@ -941,7 +941,7 @@ def classify_login_response(
 
 
 def correlate_cves(project_path: Path) -> dict[str, Any]:
-    """Carry forward only authentication-relevant CVE candidates from 4-001.
+    """Carry forward only authentication-relevant CVE candidates from 04-001.
 
     A candidate is traceability evidence only. It is never converted into a
     finding by this script.
@@ -949,14 +949,14 @@ def correlate_cves(project_path: Path) -> dict[str, Any]:
     version_path = project_path / "04-web-server-configuration" / "version" / "version.yaml"
     result: dict[str, Any] = {
         "source": "04-web-server-configuration/version/version.yaml",
-        "source_checklist": "4-001",
+        "source_checklist": "04-001",
         "candidate_count": 0,
         "candidates": [],
         "assessment_note": "Only authentication-relevant candidates are inherited; version match is not a vulnerability.",
     }
     if not version_path.exists():
         result["assessment_note"] = (
-            "4-001 version artifact tidak tersedia; authentication CVE correlation tidak dilakukan. "
+            "04-001 version artifact tidak tersedia; authentication CVE correlation tidak dilakukan. "
             "Version match is not a vulnerability."
         )
         return result
@@ -964,7 +964,7 @@ def correlate_cves(project_path: Path) -> dict[str, Any]:
     try:
         data = load_yaml(version_path)
     except Exception as exc:
-        result["assessment_note"] = f"Gagal membaca 4-001 CVE source: {exc}"
+        result["assessment_note"] = f"Gagal membaca 04-001 CVE source: {exc}"
         return result
 
     products = data.get("cve_correlation", {}).get("products", []) if isinstance(data, dict) else []
@@ -996,7 +996,7 @@ def correlate_cves(project_path: Path) -> dict[str, Any]:
                     "classification": "authentication-relevant-candidate",
                     "requires_validation": True,
                     "finding": False,
-                    "correlation_basis": "4-001 version/CPE candidate filtered for authentication-relevant terminology",
+                    "correlation_basis": "04-001 version/CPE candidate filtered for authentication-relevant terminology",
                 }
             )
 
@@ -1092,7 +1092,7 @@ def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[st
         },
         "cve_correlation": {
             "source": "04-web-server-configuration/version/version.yaml",
-            "source_checklist": "4-001",
+            "source_checklist": "04-001",
             "candidate_count": 0,
             "candidates": [],
             "assessment_note": "Authentication login CVE correlation is secondary; version match is not a vulnerability.",

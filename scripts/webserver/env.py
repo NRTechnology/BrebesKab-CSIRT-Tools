@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 env.py - Environment File Exposure
-Checklist: 4-006
+Checklist: 04-006
 Project: BrebesKab-CSIRT-Tools
 
 Purpose
@@ -19,7 +19,7 @@ This script:
 - Classifies responses based on HTTP behavior AND conservative content
   indicators, not status code alone.
 - Correlates observed server product/version information with the
-  existing 4-001 version.yaml CVE candidate evidence.
+  existing 04-001 version.yaml CVE candidate evidence.
 - Never treats a CVE/version match as a confirmed vulnerability.
 - Keeps raw probe evidence intact for later audit/report processing.
 
@@ -58,7 +58,7 @@ APP_NAME = "BrebesKab-CSIRT-Tools"
 APP_VERSION = "1.0.5"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-006"
+CHECKLIST_ID = "04-006"
 CHECKLIST_NAME = "Environment File Exposure"
 
 METHODS = ("GET", "HEAD")
@@ -526,7 +526,7 @@ def load_error_artifact(root: Path) -> Dict[str, Any]:
 
 def extract_cve_candidates(version_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Read CVE candidate evidence from the canonical 4-001 artifact.
+    Read CVE candidate evidence from the canonical 04-001 artifact.
 
     Canonical source:
         cve_correlation.products[].cves[]
@@ -1001,8 +1001,8 @@ def relevant_cve_candidates(
     """
     Keep the CVE relationship conservative.
 
-    4-006 does not independently decide whether a CVE applies. It only
-    carries forward candidate evidence from 4-001 when environment exposure
+    04-006 does not independently decide whether a CVE applies. It only
+    carries forward candidate evidence from 04-001 when environment exposure
     was actually observed.
     """
     exposure_observed = any(
@@ -1032,11 +1032,11 @@ def relevant_cve_candidates(
         result.append(
             {
                 "cve_id": str(cve_id),
-                "source": "4-001 version.yaml",
+                "source": "04-001 version.yaml",
                 "classification": "candidate",
                 "reason": (
                     "Inherited from observed product/version correlation "
-                    "in 4-001; environment-file exposure is separate "
+                    "in 04-001; environment-file exposure is separate "
                     "evidence and does not establish CVE applicability."
                 ),
             }
@@ -1131,8 +1131,8 @@ def build_artifact(
             "python": "runtime",
             "http_client": "requests",
             "yaml": "PyYAML",
-            "supporting_checklist": "4-010 Error Information Disclosure",
-            "cve_source": "4-001 Server Version Disclosure",
+            "supporting_checklist": "04-010 Error Information Disclosure",
+            "cve_source": "04-001 Server Version Disclosure",
         },
         "probe": {
             "protocols": ["http", "https"],
@@ -1163,7 +1163,7 @@ def build_artifact(
             "candidate_count": len(cve_candidates),
             "candidates": cve_candidates,
             "triage": (
-                "CVE candidates are inherited from 4-001 version "
+                "CVE candidates are inherited from 04-001 version "
                 "correlation. Version/CVE match is not a vulnerability "
                 "finding and requires prerequisite/configuration/target "
                 "evidence."
@@ -1219,8 +1219,8 @@ def print_version() -> None:
     for method in METHODS:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml + bounded environment candidates")
-    print("Supporting evidence: 4-010 errors.yaml")
-    print("CVE source: 4-001 version.yaml")
+    print("Supporting evidence: 04-010 errors.yaml")
+    print("CVE source: 04-001 version.yaml")
     print("Redirect following: disabled")
     print("Mutation payload: none")
     print("Discovery/brute force: disabled")
@@ -1296,8 +1296,8 @@ def command_init(root: Path) -> int:
         "toolchain": {
             "http_client": "requests",
             "yaml": "PyYAML",
-            "supporting_checklist": "4-010 Error Information Disclosure",
-            "cve_source": "4-001 Server Version Disclosure",
+            "supporting_checklist": "04-010 Error Information Disclosure",
+            "cve_source": "04-001 Server Version Disclosure",
         },
         "probe": {
             "protocols": ["http", "https"],
@@ -1640,7 +1640,7 @@ def command_verify(root: Path) -> int:
         errors.append("checklist harus berupa object.")
         checklist = {}
 
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append("checklist.id tidak sesuai.")
 
     target = artifact.get("target", {})
@@ -1866,7 +1866,7 @@ def command_verify(root: Path) -> int:
     )
     print(
         "[PASS] CVE Triage: candidate classification is inherited from "
-        "4-001; no automatic finding."
+        "04-001; no automatic finding."
     )
     print(
         "[PASS] Assessment: environment-file indicators are review "
@@ -1879,7 +1879,7 @@ def command_verify(root: Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "4-006 Environment File Exposure - "
+            "04-006 Environment File Exposure - "
             "BrebesKab-CSIRT-Tools"
         )
     )

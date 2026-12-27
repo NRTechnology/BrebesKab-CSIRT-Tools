@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 BrebesKab-CSIRT-Tools
-Checklist 4-004 - Backup File Exposure
+Checklist 04-004 - Backup File Exposure
 
 Controlled backup/configuration artifact exposure assessment.
 
@@ -70,7 +70,7 @@ except ImportError:
 APP_NAME = "BrebesKab-CSIRT-Tools"
 APP_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "4-004"
+CHECKLIST_ID = "04-004"
 CHECKLIST_NAME = "Backup File Exposure"
 
 METHODS = ["GET", "HEAD"]
@@ -573,7 +573,7 @@ def build_initial_artifact(
     candidate_sources: Dict[str, str],
 ) -> Dict[str, Any]:
     """
-    Build the canonical 4-004 artifact.
+    Build the canonical 04-004 artifact.
 
     This function standardizes metadata/artifact structure only. Probe,
     discovery, classification, and assessment behavior remain unchanged.
@@ -765,7 +765,7 @@ def build_initial_artifact(
         },
         "errors": [],
         "notes": [
-            "Checklist 4-004 does not automatically create vulnerability findings.",
+            "Checklist 04-004 does not automatically create vulnerability findings.",
             "Backup/archive/configuration indicators are assessment evidence for review.",
             "Optional discovery is disabled by default and requires --discover.",
             "Discovery engines generate candidates only; Python performs the authoritative re-probe and classification.",
@@ -1232,7 +1232,7 @@ def probe_one(
             timeout=DEFAULT_TIMEOUT,
             stream=True,
             headers={
-                "User-Agent": "BrebesKab-CSIRT-Tools/4-004",
+                "User-Agent": "BrebesKab-CSIRT-Tools/04-004",
                 "Accept": "*/*",
             },
         )
@@ -1358,7 +1358,7 @@ def update_cve_candidates(
             "requires_validation": False,
             "candidates": [],
             "triage_note": (
-                "4-001 version/CPE artifact tidak tersedia; "
+                "04-001 version/CPE artifact tidak tersedia; "
                 "tidak ada CVE candidate yang diwariskan."
             ),
         }
@@ -1378,7 +1378,7 @@ def update_cve_candidates(
             "requires_validation": False,
             "candidates": [],
             "triage_note": (
-                "4-001 version/CPE artifact gagal dibaca; "
+                "04-001 version/CPE artifact gagal dibaca; "
                 "CVE correlation tidak dapat diwariskan."
             ),
         }
@@ -1386,14 +1386,14 @@ def update_cve_candidates(
 
     candidates: List[Dict[str, Any]] = []
 
-    # Canonical 4-001 schema.
+    # Canonical 04-001 schema.
     correlation = version_data.get("cve_correlation")
     if isinstance(correlation, dict):
         raw = correlation.get("candidates", [])
         if isinstance(raw, list):
             candidates = [item for item in raw if isinstance(item, dict)]
 
-    # Backward compatibility with the already-generated 4-001 artifact.
+    # Backward compatibility with the already-generated 04-001 artifact.
     if not candidates:
         legacy = version_data.get("cve", {})
         if isinstance(legacy, dict):
@@ -1426,8 +1426,8 @@ def command_version() -> int:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml + bounded backup candidates")
     print("Optional discovery: ffuf preferred, gobuster fallback")
-    print("Supporting evidence: 4-010 errors.yaml")
-    print("CVE source: 4-001 version.yaml / cve_correlation")
+    print("Supporting evidence: 04-010 errors.yaml")
+    print("CVE source: 04-001 version.yaml / cve_correlation")
     print("Artifact: canonical Web Server checklist schema")
     print("Redirect following: disabled")
     print("Mutation payload: none")
@@ -1569,7 +1569,7 @@ def command_analyze(
     session = requests.Session()
     session.headers.update(
         {
-            "User-Agent": "BrebesKab-CSIRT-Tools/4-004",
+            "User-Agent": "BrebesKab-CSIRT-Tools/04-004",
             "Accept": "*/*",
         }
     )
@@ -1759,7 +1759,7 @@ def command_list(project_root: Path) -> int:
 
 def command_show(project_root: Path) -> int:
     """
-    Display the canonical 4-004 artifact without performing any network probe.
+    Display the canonical 04-004 artifact without performing any network probe.
 
     This command is read-only. It intentionally exposes the stored artifact
     metadata, source status, probe configuration, summary, CVE correlation
@@ -1831,8 +1831,8 @@ def command_show(project_root: Path) -> int:
     print()
     print("BASELINE")
     print(f"  Recon         : {baseline.get('recon_directory', '-')}")
-    print(f"  4-001 Version : {baseline.get('version_4_001', '-')}")
-    print(f"  4-010 Errors  : {baseline.get('errors_4_010', '-')}")
+    print(f"  04-001 Version : {baseline.get('version_4_001', '-')}")
+    print(f"  04-010 Errors  : {baseline.get('errors_4_010', '-')}")
     print()
     print("TOOLCHAIN")
     print(
@@ -1933,7 +1933,7 @@ def command_verify(project_root: Path) -> int:
         errors.append("project_id tidak konsisten dengan active project.")
 
     checklist = artifact.get("checklist", {})
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append("checklist.id tidak sesuai.")
 
     if checklist.get("name") != CHECKLIST_NAME:
@@ -2141,7 +2141,7 @@ def command_verify(project_root: Path) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools 4-004 Backup File Exposure"
+        description="BrebesKab-CSIRT-Tools 04-004 Backup File Exposure"
     )
 
     subparsers = parser.add_subparsers(dest="command")

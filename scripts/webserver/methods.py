@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 BrebesKab-CSIRT-Tools
-Web Server Assessment - 4-009 HTTP Methods Exposure
+Web Server Assessment - 04-009 HTTP Methods Exposure
 
 Controlled HTTP method assessment for:
     GET, HEAD, POST, OPTIONS, PUT, PATCH, DELETE, TRACE
@@ -13,7 +13,7 @@ Design:
 - Does not follow redirects.
 - Does not send mutation payloads or perform application CRUD operations.
 - Stores raw probe evidence for auditability.
-- Correlates CVE candidates from 4-001 version.yaml as heuristic evidence only.
+- Correlates CVE candidates from 04-001 version.yaml as heuristic evidence only.
 - Does not automatically declare a vulnerability from an accepted method or CVE match.
 
 Commands:
@@ -43,7 +43,7 @@ import yaml
 APP_VERSION = "1.0.3"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "4-009"
+CHECKLIST_ID = "04-009"
 CHECKLIST_NAME = "HTTP Methods / HTTP Method Exposure"
 
 METHODS = [
@@ -73,7 +73,7 @@ WEBSERVER_REL = Path("04-web-server-configuration") / "methods"
 ARTIFACT_NAME = "methods.yaml"
 EVIDENCE_NAME = "methods-probes.json"
 
-USER_AGENT = "BrebesKab-CSIRT-Tools/4-009"
+USER_AGENT = "BrebesKab-CSIRT-Tools/04-009"
 
 DEFAULT_HEADERS = {
     "User-Agent": USER_AGENT,
@@ -704,9 +704,9 @@ def build_urls(
 
 def load_version_cves() -> List[Dict[str, Any]]:
     """
-    Load heuristic CVE correlation from the canonical 4-001 version.yaml.
+    Load heuristic CVE correlation from the canonical 04-001 version.yaml.
 
-    Canonical 4-001 structure:
+    Canonical 04-001 structure:
         cve_correlation:
           products:
             - product: ...
@@ -736,7 +736,7 @@ def load_version_cves() -> List[Dict[str, Any]]:
 
     raw_candidates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    # Canonical 4-001 structure.
+    # Canonical 04-001 structure.
     products = correlation.get("products", [])
     if isinstance(products, list):
         for product in products:
@@ -762,7 +762,7 @@ def load_version_cves() -> List[Dict[str, Any]]:
                         )
                     )
 
-    # Compatibility with older 4-001 wrapper artifacts.
+    # Compatibility with older 04-001 wrapper artifacts.
     if not raw_candidates:
         legacy_products = (
             data.get("webserver_version", {})
@@ -1110,7 +1110,7 @@ def initialize_artifact() -> int:
             "endpoint_source_path": str(recon_path),
             "recon_paths": len(recon_results),
             "selected_candidates": len(candidates),
-            "cve_source": "4-001 version.yaml",
+            "cve_source": "04-001 version.yaml",
             "methods": METHODS,
             "http_https_separate": True,
             "redirect_following": False,
@@ -1176,7 +1176,7 @@ def initialize_artifact() -> int:
             "other": 0,
         },
         "cve_correlation": {
-            "source": "4-001 version.yaml",
+            "source": "04-001 version.yaml",
             "source_path": str(version_path),
             "candidate_count": 0,
             "candidates": [],
@@ -1317,7 +1317,7 @@ def analyze() -> int:
             "endpoint_source_path": str(recon_path),
             "recon_paths": len(recon_results),
             "selected_candidates": len(candidates),
-            "cve_source": "4-001 version.yaml",
+            "cve_source": "04-001 version.yaml",
             "methods": METHODS,
             "http_https_separate": True,
             "redirect_following": False,
@@ -1372,7 +1372,7 @@ def analyze() -> int:
         },
         "summary": summary,
         "cve_correlation": {
-            "source": "4-001 version.yaml",
+            "source": "04-001 version.yaml",
             "source_path": str(version_path),
             "candidate_count": len(cves),
             "candidates": cves,
@@ -1544,7 +1544,7 @@ def verify() -> int:
         errors.append("checklist tidak valid")
         checklist = {}
 
-    if checklist.get("id") != CHECKLIST_ID:
+    if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
         errors.append(f"checklist.id harus {CHECKLIST_ID}")
 
     if checklist.get("name") != CHECKLIST_NAME:
@@ -1589,8 +1589,8 @@ def verify() -> int:
     if methodology.get("endpoint_source") != "Recon directory.yaml":
         errors.append("endpoint source harus Recon directory.yaml")
 
-    if methodology.get("cve_source") != "4-001 version.yaml":
-        errors.append("CVE source harus 4-001 version.yaml")
+    if methodology.get("cve_source") not in {"04-001 version.yaml", "4-001 version.yaml"}:
+        errors.append("CVE source harus 04-001 version.yaml")
 
     if methodology.get("methods") != METHODS:
         errors.append("methodology.methods tidak sesuai dengan 8 method")
@@ -1741,7 +1741,7 @@ def verify() -> int:
                 f"berbeda dari hasil recalculation={value}"
             )
 
-    if cve_correlation.get("source") != "4-001 version.yaml":
+    if cve_correlation.get("source") not in {"04-001 version.yaml", "4-001 version.yaml"}:
         errors.append("cve_correlation.source tidak sesuai")
 
     if cve_correlation.get("candidate_count") != len(cves):
@@ -1807,7 +1807,7 @@ def show_version() -> int:
     for method in METHODS:
         print(f"  - {method}")
     print("Endpoint source: Recon directory.yaml")
-    print("CVE source: 4-001 version.yaml")
+    print("CVE source: 04-001 version.yaml")
     print("Redirect following: disabled")
     print("Mutation payload: none")
     return 0
@@ -1815,7 +1815,7 @@ def show_version() -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools - 4-009 HTTP Methods"
+        description="BrebesKab-CSIRT-Tools - 04-009 HTTP Methods"
     )
 
     parser.add_argument(

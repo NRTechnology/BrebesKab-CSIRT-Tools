@@ -96,6 +96,13 @@ LEGACY_RECON_IDS = {
     "recon-summary": "02-011",
 }
 
+LEGACY_WEBSERVER_IDS = {
+    **{f"4-{number:03d}": f"04-{number:03d}" for number in range(1, 11)},
+    "WEB-SERVER-SUMMARY": "04-011",
+}
+
+LEGACY_CHECKLIST_IDS = LEGACY_RECON_IDS | LEGACY_WEBSERVER_IDS
+
 TEXT_EXTENSIONS = {
     ".yaml", ".yml", ".json", ".txt", ".md", ".log", ".csv",
     ".xml", ".html", ".htm", ".ini", ".cfg", ".conf",
@@ -604,8 +611,26 @@ def build_file_record(path: Path, root: Path) -> dict[str, Any]:
                         summary["checklist_ids"] = ["03-001"]
                         summary["status"] = scan.get("status")
                 summary["checklist_ids"] = sorted({
-                    LEGACY_RECON_IDS.get(item, item) for item in summary["checklist_ids"]
+                    LEGACY_CHECKLIST_IDS.get(item, item) for item in summary["checklist_ids"]
                 })
+                if rel.startswith("04-web-server-configuration/") and isinstance(redacted, dict):
+                    checklist = redacted.get("checklist")
+                    item = checklist.get("id") if isinstance(checklist, dict) else redacted.get("checklist_id")
+                    if isinstance(item, str):
+                        item = LEGACY_WEBSERVER_IDS.get(item, item)
+                        if re.fullmatch(r"04-0(?:0[1-9]|1[01])", item):
+                            # References to other modules are not results for those modules.
+                            summary["checklist_ids"] = [item]
+                    if rel == "04-web-server-configuration/summary/webserver-summary.yaml":
+                        assessment = redacted.get("assessment")
+                        if isinstance(assessment, dict):
+                            completed = assessment.get("completed")
+                            total = assessment.get("checklists_total")
+                            summary["status"] = (
+                                "completed" if isinstance(total, int) and total > 0 and completed == total
+                                else "partial" if isinstance(completed, int) and completed > 0
+                                else "not-started"
+                            )
                 if rel == "02-reconnaissance/summary/summary.yaml" and isinstance(redacted, dict):
                     summary["checklist_ids"] = ["02-011"]
                     summary["status"] = redacted.get("status")
@@ -1357,7 +1382,7 @@ def build_traceability(
     sources = {record["path"]: record for record in records}
     activities = defaultdict(list)
     for entry in timeline:
-        identifier = LEGACY_RECON_IDS.get(entry.item, entry.item)
+        identifier = LEGACY_CHECKLIST_IDS.get(entry.item, entry.item)
         if entry.phase == "02-reconnaissance" and entry.item == "02-004":
             if entry.action.startswith("Peninjauan SAN lokal"):
                 identifier = "02-007"

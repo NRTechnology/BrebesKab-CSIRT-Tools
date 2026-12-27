@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - webserver/default.py
 
-Checklist: 4-003 Default Virtual Host / Unintended Host Handling
+Checklist: 04-003 Default Virtual Host / Unintended Host Handling
 
 Boundary
 --------
@@ -36,7 +36,7 @@ import yaml
 APP_NAME = "BrebesKab-CSIRT-Tools default.py"
 APP_VERSION = "1.0.3"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "4-003"
+CHECKLIST_ID = "04-003"
 CHECKLIST_NAME = "Default virtual host / unintended host handling"
 PHASE_NAME = "04 Web Server Configuration"
 
@@ -207,7 +207,7 @@ def load_context(repo_root: Path, project_id: str) -> dict[str, Any]:
     supported_ports = [port for port in (80, 443) if port in ports]
 
     if not supported_ports:
-        raise ValueError("Scope tidak memiliki port 80/443 untuk checklist 4-003.")
+        raise ValueError("Scope tidak memiliki port 80/443 untuk checklist 04-003.")
 
     return {
         "hostname": hostname,
@@ -251,7 +251,7 @@ def source_status(path: Path, block_name: str) -> str:
 
 
 def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]:
-    """Create the canonical Web Server 4-003 artifact envelope."""
+    """Create the canonical Web Server 04-003 artifact envelope."""
     now = now_iso()
     return {
         "schema_version": SCHEMA_VERSION,
@@ -303,7 +303,7 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
             "exploitation": False,
             "destructive_action": False,
             "automatic_finding": False,
-            "cve_correlation": "Inherited virtual-host/default-host candidates from 4-001",
+            "cve_correlation": "Inherited virtual-host/default-host candidates from 04-001",
         },
         "baseline": {
             "version_artifact": str(
@@ -344,7 +344,7 @@ def initial_artifact(context: dict[str, Any], project_id: str) -> dict[str, Any]
         "results": [],
         "comparisons": [],
         "cve_correlation": {
-            "source": "4-001 version/CPE evidence",
+            "source": "04-001 version/CPE evidence",
             "status": "not-run",
             "candidate_count": 0,
             "requires_validation": 0,
@@ -447,7 +447,7 @@ def extract_default_host_cves(version_data: dict[str, Any]) -> list[dict[str, An
                     "finding": False,
                     "nvd_url": cve.get("nvd_url", ""),
                     "correlation_basis": (
-                        "default/virtual-host-relevant candidate from 4-001 "
+                        "default/virtual-host-relevant candidate from 04-001 "
                         "NVD CPE applicability correlation"
                     ),
                 }
@@ -799,7 +799,7 @@ def version_cmd() -> None:
     print(f"Checklist: {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Schema   : {SCHEMA_VERSION}")
     print("Primary  : controlled Host-header comparison over HTTP/HTTPS")
-    print("Correlate: 4-001 version/CPE evidence + service baseline")
+    print("Correlate: 04-001 version/CPE evidence + service baseline")
     print("Validate : requests mandatory; curl optional corroboration")
     print("Boundary : no host fuzzing/exploitation; CVE match is review evidence only")
 
@@ -821,13 +821,13 @@ def init_cmd() -> None:
 
 @app.command("status")
 def status_cmd() -> None:
-    """Show the current 4-003 artifact status without performing network probes."""
+    """Show the current 04-003 artifact status without performing network probes."""
     repo_root = discover_repo_root()
     project_id = discover_project_id(repo_root)
     path = artifact_file(repo_root, project_id)
 
     if not path.is_file():
-        print("[FAIL] Artifact 4-003 belum diinisialisasi.")
+        print("[FAIL] Artifact 04-003 belum diinisialisasi.")
         print(f"PROJECT : {project_id}")
         print(f"FILE    : {path}")
         raise typer.Exit(code=1)
@@ -1061,13 +1061,13 @@ def analyze_cmd() -> None:
         ),
     }
     artifact["cve_correlation"] = {
-        "source": "4-001 version/CPE evidence",
+        "source": "04-001 version/CPE evidence",
         "status": "completed" if version_data else "not-available",
         "candidate_count": len(cve_candidates),
         "requires_validation": len(cve_candidates),
         "candidates": cve_candidates,
         "note": (
-            "Only virtual-host/default-host relevant candidates inherited from 4-001 "
+            "Only virtual-host/default-host relevant candidates inherited from 04-001 "
             "are recorded. Version/CPE correlation does not prove exploitability or "
             "configuration prerequisites."
         ),
@@ -1188,7 +1188,7 @@ def verify_cmd() -> None:
     if not isinstance(checklist, dict):
         errors.append("checklist tidak valid.")
     else:
-        if checklist.get("id") != CHECKLIST_ID:
+        if checklist.get("id") not in {CHECKLIST_ID, CHECKLIST_ID[1:]}:
             errors.append("checklist ID tidak sesuai.")
         if checklist.get("name") != CHECKLIST_NAME:
             errors.append("checklist name tidak sesuai.")

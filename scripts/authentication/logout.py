@@ -343,7 +343,7 @@ def empty_artifact() -> dict[str, Any]:
         },
         "cve_correlation": {
             "source": "04-web-server-configuration/version/version.yaml",
-            "source_checklist": "4-001",
+            "source_checklist": "04-001",
             "status": "not-tested",
             "candidate_count": 0,
             "candidates": [],

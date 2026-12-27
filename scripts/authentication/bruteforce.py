@@ -670,18 +670,18 @@ def cve_correlation(context: dict[str, Any]) -> dict[str, Any]:
     version_path = context["project_path"] / "04-web-server-configuration" / "version" / "version.yaml"
     result: dict[str, Any] = {
         "source": str(version_path),
-        "source_checklist": "4-001",
+        "source_checklist": "04-001",
         "candidate_count": 0,
         "candidates": [],
         "assessment_note": "CVE correlation is secondary metadata only; version match is not a vulnerability.",
     }
     if not version_path.exists():
-        result["assessment_note"] = "4-001 version.yaml tidak ditemukan; CVE correlation tidak dilakukan."
+        result["assessment_note"] = "04-001 version.yaml tidak ditemukan; CVE correlation tidak dilakukan."
         return result
     try:
         data = load_yaml(version_path)
     except Exception as exc:
-        result["assessment_note"] = f"Gagal membaca 4-001 version.yaml: {exc}"
+        result["assessment_note"] = f"Gagal membaca 04-001 version.yaml: {exc}"
         return result
 
     products = data.get("cve_correlation", {}).get("products", []) if isinstance(data, dict) else []
@@ -812,7 +812,7 @@ def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[st
         },
         "cve_correlation": {
             "source": "04-web-server-configuration/version/version.yaml",
-            "source_checklist": "4-001",
+            "source_checklist": "04-001",
             "candidate_count": 0,
             "candidates": [],
             "assessment_note": "Not tested until analyze; version match != vulnerability.",
