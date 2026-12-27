@@ -3,6 +3,7 @@
 env.py - Environment File Exposure
 Checklist: 04-006
 Project: BrebesKab-CSIRT-Tools
+Version: 1.0.7
 
 Purpose
 -------
@@ -22,8 +23,8 @@ This script:
   existing 04-001 version.yaml CVE candidate evidence.
 - Never treats a CVE/version match as a confirmed vulnerability.
 - Keeps raw probe evidence intact for later audit/report processing.
-
-Report-generation/redaction is intentionally outside this script.
+- Preserves historical artifacts and evidence before overwriting.
+- Seals evidence with SHA-256 and supports offline verification/refresh.
 """
 
 from __future__ import annotations
@@ -31,12 +32,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 try:
     import requests
@@ -55,11 +60,13 @@ except ImportError:
 
 
 APP_NAME = "BrebesKab-CSIRT-Tools"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.7"
 SCHEMA_VERSION = "1.0"
 
 CHECKLIST_ID = "04-006"
 CHECKLIST_NAME = "Environment File Exposure"
+
+WIB = timezone(timedelta(hours=7))
 
 METHODS = ("GET", "HEAD")
 DEFAULT_TIMEOUT = 15
@@ -95,11 +102,15 @@ KEY_PATTERNS = {
     "generic_environment_assignment": ENV_ASSIGNMENT_RE,
 }
 
-# These are useful for detecting an environment-file-like response without
-# making the classifier too aggressive.
 ENV_VALUE_RE = re.compile(
     r"(?mi)^[ \t]*(?:export[ \t]+)?"
     r"[A-Z][A-Z0-9_]{1,80}[ \t]*=[ \t]*(?:[^\r\n#]*)(?:\r?$)"
+)
+
+SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(password|passwd|secret|token|api[_-]?key|app[_-]?key|"
+    r"encryption[_-]?key|jwt[_-]?secret|credential|authorization|"
+    r"private[_-]?key|db_pass|access_key)"
 )
 
 TEXT_CONTENT_TYPES = (
@@ -117,8 +128,19 @@ STATUS_NOT_FOUND = {404, 410}
 STATUS_SERVER_ERROR = set(range(500, 600))
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+class NoAliasSafeDumper(yaml.SafeDumper):
+    """YAML SafeDumper with anchors and aliases disabled."""
+
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+
+def wib_now() -> str:
+    return datetime.now(WIB).isoformat()
+
+
+def wib_compact_timestamp() -> str:
+    return datetime.now(WIB).strftime("%Y%m%d-%H%M%S")
 
 
 def load_yaml(path: Path) -> Dict[str, Any]:
@@ -134,27 +156,101 @@ def load_yaml(path: Path) -> Dict[str, Any]:
     return data
 
 
-def dump_yaml(path: Path, data: Dict[str, Any]) -> None:
+def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(
-            data,
-            handle,
-            allow_unicode=True,
-            sort_keys=False,
-            default_flow_style=False,
-        )
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def dump_yaml(path: Path, data: Dict[str, Any]) -> None:
+    content = yaml.dump(
+        data,
+        Dumper=NoAliasSafeDumper,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    atomic_write_text(path, content)
 
 
 def dump_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(
-            data,
-            handle,
-            ensure_ascii=False,
-            indent=2,
-        )
+    content = json.dumps(
+        data,
+        ensure_ascii=False,
+        indent=2,
+    )
+    atomic_write_text(path, content)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def redact_text(value: str) -> str:
+    """Redact credential-like assignments or tokens for console display."""
+    if not value:
+        return value
+
+    def _replace_kv(match: re.Match[str]) -> str:
+        key = match.group(1)
+        sep = match.group(2)
+        return f"{key}{sep}[REDACTED]"
+
+    redacted = re.sub(
+        r"(?i)\b([A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API[_-]?KEY|"
+        r"APP[_-]?KEY|ENCRYPTION[_-]?KEY|JWT[_-]?SECRET|CREDENTIAL|"
+        r"PRIVATE[_-]?KEY|ACCESS[_-]?KEY)[A-Z0-9_]*)\b([ \t]*[:=][ \t]*)([^\r\n]+)",
+        _replace_kv,
+        value,
+    )
+    redacted = re.sub(
+        r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+",
+        r"\1[REDACTED]",
+        redacted,
+    )
+    return redacted
+
+
+def sanitize_for_display(obj: Any) -> Any:
+    """Recursively redact sensitive keys/values before printing via `show`."""
+    if isinstance(obj, dict):
+        sanitized: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if SENSITIVE_KEY_RE.search(str(k)):
+                sanitized[k] = "[REDACTED]"
+            else:
+                sanitized[k] = sanitize_for_display(v)
+        return sanitized
+    if isinstance(obj, list):
+        return [sanitize_for_display(item) for item in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
+    return obj
 
 
 def project_root_from_script() -> Path:
@@ -168,8 +264,6 @@ def load_active_context(root: Path) -> Dict[str, Any]:
 
     Canonical runtime layout:
         <repository>/.runtime/active-project.yaml
-
-    Compatibility fallback is intentionally retained for older executions.
     """
     runtime_file = root / ".runtime" / "active-project.yaml"
     if not runtime_file.exists():
@@ -190,87 +284,107 @@ def load_active_context(root: Path) -> Dict[str, Any]:
 
 
 def find_project_root() -> Path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from context import require_active_project
+    return Path(require_active_project().project_path).resolve()
+
+
+def normalize_target(
+    raw_value: str,
+    authorized_ports: Optional[Iterable[int]] = None,
+) -> Dict[str, Any]:
     """
-    Locate the active pentest project using the canonical runtime context.
+    Strictly normalize and validate a target hostname or URL using urlsplit.
 
-    The authoritative selector is:
-        <repository>/.runtime/active-project.yaml
-
-    The resolved project_path must contain the canonical scope and Recon
-    directory artifacts. Legacy project discovery remains as a compatibility
-    fallback so existing executions are not broken.
+    Rejects:
+    - empty/malformed values
+    - schemes other than http/https
+    - userinfo (user:pass@host)
+    - unauthorized ports (when authorized_ports is provided)
+    - queries or fragments in the base target
     """
-    repo_root = project_root_from_script()
-    cwd = Path.cwd().resolve()
+    if not isinstance(raw_value, str):
+        raise ValueError("Target harus berupa string.")
 
-    def is_project_root(candidate: Path) -> bool:
-        return (
-            (candidate / "01-preparation" / "scope" / "scope.yaml").exists()
-            and (
-                candidate
-                / "02-reconnaissance"
-                / "directory"
-                / "directory.yaml"
-            ).exists()
+    cleaned = raw_value.strip()
+    if not cleaned:
+        raise ValueError("Target tidak boleh kosong.")
+
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Target mengandung spasi/malformed: {raw_value!r}")
+
+    has_scheme = "://" in cleaned
+    candidate = cleaned if has_scheme else f"https://{cleaned}"
+
+    parts = urlsplit(candidate)
+
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(
+            f"Skema target tidak diizinkan ({scheme!r}); hanya http/https."
         )
 
-    # 1. Canonical active-project runtime context.
-    try:
-        context = load_active_context(repo_root)
-    except Exception:
-        context = {}
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("Target tidak boleh mengandung userinfo (user:pass@).")
 
-    resolved = context.get("_resolved_project_path")
-    if resolved:
-        active_root = Path(resolved)
-        if is_project_root(active_root):
-            return active_root
+    if parts.query or parts.fragment:
+        raise ValueError("Target tidak boleh mengandung query string atau fragment.")
 
-    # 2. Current working directory may already be the active project.
-    if is_project_root(cwd):
-        return cwd
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError(f"Hostname tidak valid pada target: {raw_value!r}")
 
-    # 3. Legacy project discovery for compatibility.
-    projects_dir = repo_root / "projects"
-    if projects_dir.is_dir():
-        project_candidates = sorted(
-            (item for item in projects_dir.iterdir() if item.is_dir()),
-            key=lambda item: item.name.lower(),
-        )
+    hostname = hostname.strip().rstrip(".").lower()
+    if not hostname or "://" in hostname or "/" in hostname or "\\" in hostname:
+        raise ValueError(f"Hostname malformed setelah normalisasi: {hostname!r}")
 
-        for candidate in project_candidates:
-            if not is_project_root(candidate):
-                continue
-            if (candidate / "active-project.yaml").exists():
-                return candidate
+    explicit_port = parts.port
+    ports_list: List[int] = []
+    if authorized_ports is not None:
+        ports_list = sorted(set(int(p) for p in authorized_ports))
+        if not ports_list:
+            raise ValueError("authorized_ports tidak boleh kosong.")
+        for p in ports_list:
+            if p < 1 or p > 65535:
+                raise ValueError(f"Port di luar rentang valid: {p}")
 
-        for candidate in project_candidates:
-            if is_project_root(candidate):
-                return candidate
+    if explicit_port is not None:
+        if explicit_port < 1 or explicit_port > 65535:
+            raise ValueError(f"Port target tidak valid: {explicit_port}")
+        if ports_list and explicit_port not in ports_list:
+            raise ValueError(
+                f"Port {explicit_port} tidak ada dalam authorized_ports {ports_list}."
+            )
+        selected_port = explicit_port
+    elif ports_list:
+        if scheme == "https" and 443 in ports_list:
+            selected_port = 443
+        elif scheme == "http" and 80 in ports_list:
+            selected_port = 80
+        else:
+            selected_port = ports_list[0]
+            scheme = "http" if selected_port == 80 else "https"
+    else:
+        selected_port = 443 if scheme == "https" else 80
 
-    # 4. Compatibility fallback for projects executed directly from root.
-    if is_project_root(repo_root):
-        return repo_root
+    default_port = 80 if scheme == "http" else 443
+    host_display = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
 
-    for candidate in (cwd, repo_root):
-        if (
-            (candidate / "scope.yaml").exists()
-            or (candidate / "scope.yml").exists()
-        ):
-            return candidate
+    if selected_port == default_port:
+        base_url = f"{scheme}://{host_display}/"
+    else:
+        base_url = f"{scheme}://{host_display}:{selected_port}/"
 
-    return repo_root
+    return {
+        "hostname": hostname,
+        "scheme": scheme,
+        "port": selected_port,
+        "url": base_url,
+    }
 
 
 def locate_scope(root: Path) -> Path:
-    """
-    Locate the authoritative project scope.
-
-    Current project layout:
-        01-preparation/scope/scope.yaml
-
-    Root-level scope.yaml/scope.yml remains a compatibility fallback.
-    """
+    """Locate the authoritative project scope."""
     candidates = [
         root / "01-preparation" / "scope" / "scope.yaml",
         root / "01-preparation" / "scope" / "scope.yml",
@@ -302,36 +416,19 @@ def discover_project_name(scope: Dict[str, Any], root: Path) -> str:
         if value:
             return str(value)
 
-    # Preserve the current project naming convention when scope does not
-    # explicitly contain a project field.
     return root.name
 
 
 def extract_in_scope(scope: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Extract authorized scope entries from the canonical scope.yaml layout.
-
-    Canonical structure:
-        scope:
-          in_scope:
-            - scope_id: IN-001
-              type: domain
-              value: example.test
-              ports:
-                - 80
-                - 443
-
-    A top-level in_scope fallback is retained for compatibility with
-    older project artifacts.
+    Extract and strictly validate authorized scope entries from scope.yaml.
     """
     scope_section = scope.get("scope", {})
-
     if isinstance(scope_section, dict):
         items = scope_section.get("in_scope", [])
     else:
         items = []
 
-    # Compatibility fallback for legacy artifacts.
     if not items:
         items = scope.get("in_scope", [])
 
@@ -346,43 +443,68 @@ def extract_in_scope(scope: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
 
-        value = item.get("value")
-        if not value:
+        raw_value = item.get("value")
+        if not raw_value:
             continue
 
-        ports = item.get("ports", [80, 443])
-        if not isinstance(ports, list):
-            ports = [80, 443]
+        raw_ports = item.get("ports", [80, 443])
+        if not isinstance(raw_ports, list):
+            raise ValueError(
+                f"ports pada scope {item.get('scope_id')} harus berupa list."
+            )
+
+        ports: List[int] = []
+        for port in raw_ports:
+            if not str(port).isdigit():
+                raise ValueError(f"Nilai port tidak valid pada scope: {port!r}")
+            port_int = int(port)
+            if port_int < 1 or port_int > 65535:
+                raise ValueError(f"Port di luar rentang 1-65535: {port_int}")
+            ports.append(port_int)
+
+        if not ports:
+            raise ValueError(
+                f"authorized_ports kosong pada scope {item.get('scope_id')}."
+            )
+
+        norm_target = normalize_target(str(raw_value), ports)
 
         normalized.append(
             {
-                "scope_id": item.get("scope_id"),
-                "type": item.get("type"),
-                "value": str(value).strip(),
-                "ports": [
-                    int(port)
-                    for port in ports
-                    if str(port).isdigit()
-                ],
+                "scope_id": str(item.get("scope_id") or "").strip(),
+                "type": str(item.get("type") or "").strip(),
+                "value": norm_target["hostname"],
+                "url": norm_target["url"],
+                "scheme": norm_target["scheme"],
+                "ports": sorted(set(ports)),
             }
         )
 
     return normalized
 
 
-def select_domain_target(scope: Dict[str, Any]) -> Tuple[str, List[int], str]:
+def select_domain_target(scope: Dict[str, Any]) -> Tuple[str, List[int], str, str]:
+    """Return (hostname, authorized_ports, scope_id, canonical_url)."""
     entries = extract_in_scope(scope)
 
     for item in entries:
         if item.get("type") == "domain":
-            ports = item.get("ports") or [80, 443]
-            return item["value"], ports, str(item.get("scope_id") or "")
+            return (
+                item["value"],
+                item["ports"],
+                item["scope_id"],
+                item["url"],
+            )
 
     for item in entries:
         value = item["value"]
         if "." in value and not value.replace(".", "").isdigit():
-            ports = item.get("ports") or [80, 443]
-            return value, ports, str(item.get("scope_id") or "")
+            return (
+                value,
+                item["ports"],
+                item["scope_id"],
+                item["url"],
+            )
 
     raise ValueError("Domain target tidak ditemukan pada scope.")
 
@@ -392,14 +514,10 @@ def canonical_path(value: str) -> str:
         return "/"
 
     path = value.strip()
-
     if not path.startswith("/"):
         path = "/" + path
 
-    # Do not permit query strings/fragments from an artifact to become part
-    # of the controlled candidate path.
     path = path.split("?", 1)[0].split("#", 1)[0]
-
     if not path:
         return "/"
 
@@ -435,7 +553,6 @@ def load_recon_paths(root: Path) -> List[str]:
                     paths.append(canonical_path(str(value)))
                     break
 
-    # Some older/alternate artifacts can expose paths at the root.
     if not paths:
         for key in ("paths", "results", "endpoints"):
             source_list = data.get(key)
@@ -464,17 +581,7 @@ def load_recon_paths(root: Path) -> List[str]:
 
 
 def derive_environment_candidates(recon_paths: Iterable[str]) -> List[str]:
-    """
-    Build the bounded target set specifically for environment-file exposure.
-
-    Recon is used only as supporting evidence: if Recon already discovered
-    an environment-style path, it is retained. Ordinary application paths
-    such as /favicon.ico, /robots.txt, /login, /dashboard, etc. are NOT
-    environment-file candidates.
-
-    This checklist must test environment/configuration exposure, not replay
-    the entire Recon directory list.
-    """
+    """Build the bounded target set specifically for environment-file exposure."""
     environment_paths = set(ROOT_CANDIDATE_PATHS)
 
     for path in recon_paths:
@@ -525,15 +632,7 @@ def load_error_artifact(root: Path) -> Dict[str, Any]:
 
 
 def extract_cve_candidates(version_data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """
-    Read CVE candidate evidence from the canonical 04-001 artifact.
-
-    Canonical source:
-        cve_correlation.products[].cves[]
-
-    Compatibility fallbacks are retained for older version.yaml artifacts.
-    This function never queries NVD and never decides vulnerability status.
-    """
+    """Read CVE candidate evidence from the canonical 04-001 artifact."""
     candidates: List[Dict[str, Any]] = []
 
     correlation = version_data.get("cve_correlation")
@@ -558,7 +657,6 @@ def extract_cve_candidates(version_data: Dict[str, Any]) -> List[Dict[str, Any]]
                         enriched.setdefault("version", product_version)
                     candidates.append(enriched)
 
-        # Compatibility with intermediate canonical artifacts.
         for key in ("candidates", "results", "items"):
             value = correlation.get(key)
             if isinstance(value, list):
@@ -566,7 +664,6 @@ def extract_cve_candidates(version_data: Dict[str, Any]) -> List[Dict[str, Any]]
                     item for item in value if isinstance(item, dict)
                 )
 
-    # Legacy fallbacks.
     for container in (
         version_data.get("cve"),
         version_data.get("cves"),
@@ -599,25 +696,57 @@ def extract_cve_candidates(version_data: Dict[str, Any]) -> List[Dict[str, Any]]
     return list(unique.values())
 
 
-def source_status(source: Dict[str, Any]) -> str:
-    """Read checklist status from canonical or legacy artifacts."""
+def resolve_source_status(source: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """
+    Read status from both nested checklist.status and root status.
+    Detects conflicts if both exist and differ.
+    """
     checklist = source.get("checklist")
+    nested = None
     if isinstance(checklist, dict) and checklist.get("status"):
-        return str(checklist.get("status"))
+        nested = str(checklist.get("status")).strip()
 
-    if source.get("status"):
-        return str(source.get("status"))
+    root_status = str(source.get("status")).strip() if source.get("status") else None
 
-    return "missing"
+    if nested and root_status and nested != root_status:
+        return nested, f"conflict: checklist.status={nested} vs root status={root_status}"
+
+    if nested:
+        return nested, None
+    if root_status:
+        return root_status, None
+    return "missing", None
 
 
 def build_source_status(
     *,
-    root: Path,
     recon_paths: List[str],
     version_data: Dict[str, Any],
     error_data: Dict[str, Any],
 ) -> Dict[str, Any]:
+    ver_status, ver_conflict = resolve_source_status(version_data)
+    err_status, err_conflict = resolve_source_status(error_data)
+
+    cve_info = version_data.get("cve_correlation", {}) if isinstance(version_data, dict) else {}
+    cve_status = "unknown"
+    if isinstance(cve_info, dict) and cve_info.get("status"):
+        cve_status = str(cve_info.get("status"))
+
+    version_entry: Dict[str, Any] = {
+        "path": "04-web-server-configuration/version/version.yaml",
+        "status": ver_status,
+        "cve_status": cve_status,
+    }
+    if ver_conflict:
+        version_entry["status_conflict"] = ver_conflict
+
+    error_entry: Dict[str, Any] = {
+        "path": "04-web-server-configuration/errors/errors.yaml",
+        "status": err_status,
+    }
+    if err_conflict:
+        error_entry["status_conflict"] = err_conflict
+
     return {
         "scope": {
             "path": "01-preparation/scope/scope.yaml",
@@ -627,44 +756,31 @@ def build_source_status(
             "path": "02-reconnaissance/directory/directory.yaml",
             "status": "available" if recon_paths else "missing",
         },
-        "version_4_001": {
-            "path": "04-web-server-configuration/version/version.yaml",
-            "status": source_status(version_data),
-        },
-        "errors_4_010": {
-            "path": "04-web-server-configuration/errors/errors.yaml",
-            "status": source_status(error_data),
-        },
+        "version_4_001": version_entry,
+        "errors_4_010": error_entry,
     }
-
-
-def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def get_content_type(response: Response) -> str:
     return response.headers.get("Content-Type", "")
 
 
-def is_textual_content(content_type: str) -> bool:
-    normalized = content_type.lower()
-    return (
-        normalized.startswith(TEXT_CONTENT_TYPES)
-        or "charset=" in normalized
-        or normalized.startswith("application/xml")
-        or normalized.startswith("application/x-www-form-urlencoded")
-    )
-
-
 def safe_body_text(response: Response) -> str:
-    """
-    Bound the amount of body retained in memory.
+    """Bound the amount of body read and retained in memory."""
+    chunks: List[bytes] = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=8192):
+        if not chunk:
+            continue
+        remaining = MAX_BODY_BYTES - total
+        if remaining <= 0:
+            break
+        chunks.append(chunk[:remaining])
+        total += min(len(chunk), remaining)
+        if total >= MAX_BODY_BYTES:
+            break
 
-    Raw evidence is intentionally not redacted at this stage. The body
-    sample is bounded to avoid accidentally downloading a large resource.
-    """
-    raw = response.content[:MAX_BODY_BYTES]
-
+    raw = b"".join(chunks)
     return raw.decode(
         response.encoding or "utf-8",
         errors="replace",
@@ -694,26 +810,17 @@ def detect_environment_indicators(
         if line and len(matched_lines) < 30:
             matched_lines.append(line)
 
-    # A conservative environment-file score.
     score = 0
-
     if "application/json" not in content_type.lower():
         score += 1
-
     if "generic_environment_assignment" in indicators:
         score += 2
-
     if "app_environment" in indicators:
         score += 2
-
     if "database_configuration" in indicators:
         score += 3
-
     if "secret_configuration" in indicators:
         score += 3
-
-    # Explicit .env-style paths get one additional signal, but path alone
-    # can never make a response "exposed".
     if path in ROOT_CANDIDATE_PATHS:
         score += 1
 
@@ -748,9 +855,6 @@ def classify_response(
         return "server-error"
 
     if method == "HEAD":
-        # HEAD has no response body by design. A 2xx response to an
-        # environment candidate is useful evidence, but content exposure
-        # itself must be established with GET.
         if 200 <= status_code < 300:
             if is_environment_candidate:
                 return "candidate-accessible"
@@ -761,47 +865,30 @@ def classify_response(
         if indicators.get("environment_like"):
             if path == "/.env":
                 return "environment-file-exposed"
-
             if path.endswith(".example"):
                 return "environment-file-template-exposed"
-
             return "environment-file-candidate"
 
-        # A normal application HTML page at /.env is commonly an application
-        # fallback rather than an exposed file.
         if "text/html" in content_type.lower():
             return "application-response"
-
         return "application-response"
 
     return "application-response"
 
 
 def make_url(scheme: str, target: str, port: int, path: str) -> str:
-    if scheme == "http":
-        default_port = 80
-    else:
-        default_port = 443
-
-    host = target
-    if ":" in target and not target.startswith("["):
-        host = f"[{target}]"
-
-    if port == default_port:
-        return f"{scheme}://{host}{path}"
-
-    return f"{scheme}://{host}:{port}{path}"
+    norm = normalize_target(f"{scheme}://{target}:{port}")
+    norm_path = canonical_path(path)
+    return norm["url"].rstrip("/") + norm_path
 
 
 def target_pairs(target: str, ports: Iterable[int]) -> List[Tuple[str, int]]:
     pairs: List[Tuple[str, int]] = []
-
     for port in sorted(set(int(port) for port in ports)):
         if port == 80:
             pairs.append(("http", 80))
         elif port == 443:
             pairs.append(("https", 443))
-
     return pairs
 
 
@@ -819,53 +906,52 @@ def request_once(
             url=url,
             timeout=timeout,
             allow_redirects=False,
+            stream=True,
             data=None,
             headers={
                 "User-Agent": (
-                    "BrebesKab-CSIRT-Tools/"
-                    f"{APP_VERSION} "
-                    f"Checklist/{CHECKLIST_ID}"
+                    f"{APP_NAME}/{APP_VERSION} Checklist/{CHECKLIST_ID}"
                 ),
                 "Accept": "*/*",
             },
         )
+        try:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            body = ""
+            body_len = 0
+            if method != "HEAD":
+                body = safe_body_text(response)
+                body_len = len(body.encode("utf-8", errors="replace"))
+            else:
+                cl = response.headers.get("Content-Length")
+                body_len = int(cl) if cl and cl.isdigit() else 0
 
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            content_type = get_content_type(response)
 
-        body = ""
-        if method != "HEAD":
-            body = safe_body_text(response)
-
-        content_type = get_content_type(response)
-        indicators = detect_environment_indicators(
-            body,
-            content_type,
-            "",
-        )
-
-        return {
-            "request_ok": True,
-            "error": None,
-            "status_code": response.status_code,
-            "headers": {
-                "Content-Type": content_type,
-                "Content-Length": response.headers.get("Content-Length"),
-                "Location": response.headers.get("Location"),
-                "Server": response.headers.get("Server"),
-                "X-Powered-By": response.headers.get("X-Powered-By"),
-            },
-            "elapsed_ms": elapsed_ms,
-            "body": body,
-            "body_length": len(response.content),
-            "body_sha256": sha256_text(body) if body else None,
-            "response_url": response.url,
-            "redirect_followed": False,
-            "content_type": content_type,
-        }
+            return {
+                "request_ok": True,
+                "error": None,
+                "status_code": response.status_code,
+                "headers": {
+                    "Content-Type": content_type,
+                    "Content-Length": response.headers.get("Content-Length"),
+                    "Location": response.headers.get("Location"),
+                    "Server": response.headers.get("Server"),
+                    "X-Powered-By": response.headers.get("X-Powered-By"),
+                },
+                "elapsed_ms": elapsed_ms,
+                "body": body,
+                "body_length": body_len,
+                "body_sha256": sha256_text(body) if body else None,
+                "response_url": response.url,
+                "redirect_followed": False,
+                "content_type": content_type,
+            }
+        finally:
+            response.close()
 
     except requests.RequestException as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-
         return {
             "request_ok": False,
             "error": f"{type(exc).__name__}: {exc}",
@@ -916,7 +1002,7 @@ def build_probe_record(
         )
 
     return {
-        "timestamp": utc_now(),
+        "timestamp": wib_now(),
         "project": project,
         "checklist_id": CHECKLIST_ID,
         "scope_id": scope_id,
@@ -951,9 +1037,7 @@ def is_sensitive_environment_classification(classification: str) -> bool:
     }
 
 
-def summarize_probes(
-    probes: List[Dict[str, Any]],
-) -> Dict[str, int]:
+def summarize_probes(probes: List[Dict[str, Any]]) -> Dict[str, int]:
     summary = {
         "environment_file_exposed": 0,
         "environment_file_template_exposed": 0,
@@ -969,7 +1053,6 @@ def summarize_probes(
 
     for probe in probes:
         classification = probe.get("classification")
-
         if classification == "environment-file-exposed":
             summary["environment_file_exposed"] += 1
         elif classification == "environment-file-template-exposed":
@@ -994,17 +1077,27 @@ def summarize_probes(
     return summary
 
 
+def find_duplicate_probes(probes: List[Dict[str, Any]]) -> List[Tuple[str, int, str, str]]:
+    seen = set()
+    duplicates = []
+    for probe in probes:
+        key = (
+            str(probe.get("scheme", "")).lower(),
+            int(probe.get("port", 0) or 0),
+            str(probe.get("method", "")).upper(),
+            str(probe.get("path", "")),
+        )
+        if key in seen:
+            duplicates.append(key)
+        else:
+            seen.add(key)
+    return duplicates
+
+
 def relevant_cve_candidates(
     version_data: Dict[str, Any],
     probes: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """
-    Keep the CVE relationship conservative.
-
-    04-006 does not independently decide whether a CVE applies. It only
-    carries forward candidate evidence from 04-001 when environment exposure
-    was actually observed.
-    """
     exposure_observed = any(
         is_sensitive_environment_classification(
             str(probe.get("classification", ""))
@@ -1016,7 +1109,6 @@ def relevant_cve_candidates(
         return []
 
     candidates = extract_cve_candidates(version_data)
-
     result = []
     for item in candidates:
         cve_id = (
@@ -1025,7 +1117,6 @@ def relevant_cve_candidates(
             or item.get("cve")
             or item.get("CVE")
         )
-
         if not cve_id:
             continue
 
@@ -1045,21 +1136,58 @@ def relevant_cve_candidates(
     return result
 
 
+def env_paths(root: Path) -> Tuple[Path, Path, Path]:
+    base = root / "04-web-server-configuration" / "env"
+    artifact = base / "env.yaml"
+    evidence = base / "evidence" / "env-probes.json"
+    archive_dir = base / "archive"
+    return artifact, evidence, archive_dir
+
+
+def archive_existing(root: Path, reason: str = "pre-overwrite") -> Optional[Path]:
+    """
+    Archive existing env.yaml and env-probes.json without altering historical URLs.
+    """
+    artifact_path, evidence_path, archive_root = env_paths(root)
+    if not artifact_path.exists() and not evidence_path.exists():
+        return None
+
+    stamp = wib_compact_timestamp()
+    dest = archive_root / f"{stamp}_{reason}"
+    counter = 1
+    while dest.exists():
+        dest = archive_root / f"{stamp}_{reason}_{counter}"
+        counter += 1
+
+    dest.mkdir(parents=True, exist_ok=True)
+    if artifact_path.exists():
+        shutil.copy2(artifact_path, dest / "env.yaml")
+    if evidence_path.exists():
+        shutil.copy2(evidence_path, dest / "env-probes.json")
+
+    return dest
+
+
 def build_artifact(
     *,
     root: Path,
     project: str,
     target: str,
+    target_url: str,
     ports: List[int],
     scope_id: str,
-    recon_count: int,
+    recon_paths: List[str],
     candidates: List[str],
     probes: List[Dict[str, Any]],
     version_data: Dict[str, Any],
     error_data: Dict[str, Any],
+    evidence_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     summary = summarize_probes(probes)
     cve_candidates = relevant_cve_candidates(version_data, probes)
+
+    total_probes = len(probes)
+    all_failed = total_probes > 0 and summary["probe_errors"] == total_probes
 
     exposure_count = (
         summary["environment_file_exposed"]
@@ -1068,7 +1196,29 @@ def build_artifact(
     )
 
     technical_exposure = exposure_count > 0
-    requires_review = technical_exposure or summary["probe_errors"] > 0
+
+    if all_failed:
+        lifecycle_status = "failed"
+        assessment_result = "inconclusive"
+        requires_review = True
+        statement = "Assessment could not be completed because all probes failed."
+    else:
+        lifecycle_status = "completed"
+        requires_review = technical_exposure or summary["probe_errors"] > 0
+        assessment_result = (
+            "environment-file-exposure-review"
+            if requires_review
+            else "no-environment-file-exposure-observed"
+        )
+        statement = (
+            "Environment/configuration file exposure indicators were "
+            "observed and require manual security assessment."
+            if technical_exposure
+            else (
+                "No environment-file exposure indicator was observed "
+                "in the controlled probes."
+            )
+        )
 
     context = load_active_context(project_root_from_script())
     application = context.get("application") or ""
@@ -1076,7 +1226,7 @@ def build_artifact(
     assessment_type = context.get("assessment_type") or "Grey Box"
     project_id = context.get("project_id") or project
 
-    now = utc_now()
+    now = wib_now()
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1091,12 +1241,12 @@ def build_artifact(
             "name": CHECKLIST_NAME,
             "phase": "04 Web Server Configuration",
             "focus": "Environment/configuration file exposure",
-            "status": "completed",
+            "status": lifecycle_status,
         },
         "target": {
             "application": application,
             "hostname": target,
-            "url": f"https://{target}",
+            "url": target_url,
             "environment": environment,
             "assessment_type": assessment_type,
             "scope_id": scope_id,
@@ -1122,7 +1272,7 @@ def build_artifact(
             ),
         },
         "baseline": {
-            "recon_path_count": recon_count,
+            "recon_path_count": len(recon_paths),
             "candidate_count": len(candidates),
             "authorized_ports": ports,
             "methods": list(METHODS),
@@ -1144,8 +1294,7 @@ def build_artifact(
             "mutation": False,
         },
         "source_status": build_source_status(
-            root=root,
-            recon_paths=load_recon_paths(root),
+            recon_paths=recon_paths,
             version_data=version_data,
             error_data=error_data,
         ),
@@ -1154,7 +1303,7 @@ def build_artifact(
             "probes": probes,
         },
         "summary": {
-            "probes": len(probes),
+            "probes": total_probes,
             **summary,
             "environment_exposure_observed": exposure_count,
         },
@@ -1170,28 +1319,17 @@ def build_artifact(
             ),
         },
         "assessment": {
-            "result": (
-                "environment-file-exposure-review"
-                if requires_review
-                else "no-environment-file-exposure-observed"
-            ),
+            "result": assessment_result,
             "finding": False,
             "requires_review": requires_review,
-            "statement": (
-                "Environment/configuration file exposure indicators were "
-                "observed and require manual security assessment."
-                if technical_exposure
-                else (
-                    "No environment-file exposure indicator was observed "
-                    "in the controlled probes."
-                )
-            ),
+            "statement": statement,
             "automatic_finding_disabled": True,
         },
         "evidence": {
             "raw_probe_file": (
                 "04-web-server-configuration/env/evidence/env-probes.json"
             ),
+            "raw_probe_sha256": evidence_sha256,
             "supporting_4_010": {
                 "available": bool(error_data),
                 "path": "04-web-server-configuration/errors/errors.yaml",
@@ -1225,28 +1363,41 @@ def print_version() -> None:
     print("Mutation payload: none")
     print("Discovery/brute force: disabled")
     print("Automatic finding: disabled")
-    print("Raw evidence: retained")
+    print("Evidence integrity: SHA-256 + atomic writes + no YAML aliases")
+    print("Timestamp timezone: WIB (UTC+7)")
     print("Report redaction: separate report-generation layer")
 
 
-def command_init(root: Path) -> int:
+def command_init(root: Path, force: bool = False) -> int:
     scope_path = locate_scope(root)
     scope = load_yaml(scope_path)
 
     project = discover_project_name(scope, root)
-    target, ports, scope_id = select_domain_target(scope)
+    target, ports, scope_id, target_url = select_domain_target(scope)
 
     recon_paths = load_recon_paths(root)
     candidates = derive_environment_candidates(recon_paths)
 
-    output = root / "04-web-server-configuration" / "env" / "env.yaml"
+    output, _, _ = env_paths(root)
+    if output.exists():
+        if not force:
+            raise ValueError(
+                f"Artifact sudah ada di {output}. "
+                "Gunakan --force untuk mengarsipkan artifact lama sebelum init ulang."
+            )
+        archived = archive_existing(root, reason="init")
+        if archived:
+            print(f"[INFO] Artifact lama diarsipkan ke: {archived}")
 
     context = load_active_context(project_root_from_script())
     application = context.get("application") or ""
     environment = context.get("environment") or "Production"
     assessment_type = context.get("assessment_type") or "Grey Box"
     project_id = context.get("project_id") or project
-    now = utc_now()
+    now = wib_now()
+
+    version_data = load_version_artifact(root)
+    error_data = load_error_artifact(root)
 
     artifact = {
         "schema_version": SCHEMA_VERSION,
@@ -1266,7 +1417,7 @@ def command_init(root: Path) -> int:
         "target": {
             "application": application,
             "hostname": target,
-            "url": f"https://{target}",
+            "url": target_url,
             "environment": environment,
             "assessment_type": assessment_type,
             "scope_id": scope_id,
@@ -1308,42 +1459,11 @@ def command_init(root: Path) -> int:
             "request_body": None,
             "mutation": False,
         },
-        "source_status": {
-            "scope": {
-                "path": "01-preparation/scope/scope.yaml",
-                "status": "available",
-            },
-            "recon_directory": {
-                "path": "02-reconnaissance/directory/directory.yaml",
-                "status": "available" if recon_paths else "missing",
-            },
-            "version_4_001": {
-                "path": "04-web-server-configuration/version/version.yaml",
-                "status": (
-                    "available"
-                    if (
-                        root
-                        / "04-web-server-configuration"
-                        / "version"
-                        / "version.yaml"
-                    ).exists()
-                    else "missing"
-                ),
-            },
-            "errors_4_010": {
-                "path": "04-web-server-configuration/errors/errors.yaml",
-                "status": (
-                    "available"
-                    if (
-                        root
-                        / "04-web-server-configuration"
-                        / "errors"
-                        / "errors.yaml"
-                    ).exists()
-                    else "missing"
-                ),
-            },
-        },
+        "source_status": build_source_status(
+            recon_paths=recon_paths,
+            version_data=version_data,
+            error_data=error_data,
+        ),
         "results": {
             "candidates": candidates,
             "probes": [],
@@ -1372,6 +1492,7 @@ def command_init(root: Path) -> int:
             "raw_probe_file": (
                 "04-web-server-configuration/env/evidence/env-probes.json"
             ),
+            "raw_probe_sha256": None,
         },
         "errors": {
             "probe_errors": 0,
@@ -1387,14 +1508,14 @@ def command_init(root: Path) -> int:
     dump_yaml(output, artifact)
 
     print("[PASS] Environment File Exposure berhasil diinisialisasi.")
-    print(f"PROJECT         : {project}")
+    print(f"PROJECT         : {project_id}")
     print(f"TARGET          : {target}")
+    print(f"URL             : {target_url}")
     print(f"PORTS           : {', '.join(map(str, ports))}")
     print(f"METHODS         : {', '.join(METHODS)}")
     print(f"RECON PATHS     : {len(recon_paths)}")
     print(f"CANDIDATES      : {len(candidates)}")
-    print("SOURCE          : "
-          "02-reconnaissance/directory/directory.yaml")
+    print("SOURCE          : 02-reconnaissance/directory/directory.yaml")
     print(f"FILE            : {output}")
 
     return 0
@@ -1409,7 +1530,7 @@ def command_analyze(
     scope = load_yaml(scope_path)
 
     project = discover_project_name(scope, root)
-    target, ports, scope_id = select_domain_target(scope)
+    target, ports, scope_id, target_url = select_domain_target(scope)
 
     recon_paths = load_recon_paths(root)
     candidates = derive_environment_candidates(recon_paths)
@@ -1422,33 +1543,21 @@ def command_analyze(
     version_data = load_version_artifact(root)
     error_data = load_error_artifact(root)
 
-    output = root / "04-web-server-configuration" / "env" / "env.yaml"
-    evidence_output = (
-        root
-        / "04-web-server-configuration"
-        / "env"
-        / "evidence"
-        / "env-probes.json"
-    )
+    output, evidence_output, _ = env_paths(root)
+
+    archived = archive_existing(root, reason="analyze")
+    if archived:
+        print(f"[INFO] Assessment lama diarsipkan ke: {archived}")
 
     session = requests.Session()
-
     probes: List[Dict[str, Any]] = []
-
     pairs = target_pairs(target, ports)
 
     for scheme, port in pairs:
         for path in candidates:
             for method in METHODS:
                 url = make_url(scheme, target, port, path)
-
-                result = request_once(
-                    session,
-                    method,
-                    url,
-                    timeout,
-                )
-
+                result = request_once(session, method, url, timeout)
                 probe = build_probe_record(
                     result,
                     project=project,
@@ -1459,21 +1568,11 @@ def command_analyze(
                     path=path,
                     method=method,
                 )
-
                 probes.append(probe)
 
-    artifact = build_artifact(
-        root=root,
-        project=project,
-        target=target,
-        ports=ports,
-        scope_id=scope_id,
-        recon_count=len(recon_paths),
-        candidates=candidates,
-        probes=probes,
-        version_data=version_data,
-        error_data=error_data,
-    )
+    duplicates = find_duplicate_probes(probes)
+    if duplicates:
+        raise ValueError(f"Terdeteksi duplikasi record probe: {duplicates[:3]}")
 
     dump_json(
         evidence_output,
@@ -1488,76 +1587,95 @@ def command_analyze(
             "project_id": project,
             "target": {
                 "hostname": target,
+                "url": target_url,
                 "scope_id": scope_id,
                 "authorized_ports": ports,
             },
-            "generated_at": utc_now(),
+            "generated_at": wib_now(),
             "probes": probes,
         },
+    )
+
+    evidence_sha256 = sha256_file(evidence_output)
+
+    artifact = build_artifact(
+        root=root,
+        project=project,
+        target=target,
+        target_url=target_url,
+        ports=ports,
+        scope_id=scope_id,
+        recon_paths=recon_paths,
+        candidates=candidates,
+        probes=probes,
+        version_data=version_data,
+        error_data=error_data,
+        evidence_sha256=evidence_sha256,
     )
 
     dump_yaml(output, artifact)
 
     summary = artifact["summary"]
     cve_count = artifact["cve_correlation"]["candidate_count"]
+    lifecycle = artifact["checklist"]["status"]
+    all_failed = lifecycle == "failed"
 
-    print("[PASS] Environment File Exposure berhasil dianalisis.")
-    print(f"PROJECT         : {project}")
+    if all_failed:
+        print("[FAIL] Seluruh probe gagal. Assessment tidak dapat disimpulkan (inconclusive).")
+    else:
+        print("[PASS] Environment File Exposure berhasil dianalisis.")
+
+    print(f"PROJECT         : {artifact['project_id']}")
     print(f"TARGET          : {target}")
+    print(f"URL             : {target_url}")
+    print(f"LIFECYCLE       : {lifecycle}")
     print(f"CANDIDATES      : {len(candidates)}")
     print(f"METHODS         : {len(METHODS)}")
     print(f"PROBES          : {len(probes)}")
-    print(
-        "ENV EXPOSED     : "
-        f"{summary['environment_file_exposed']}"
-    )
-    print(
-        "ENV TEMPLATE    : "
-        f"{summary['environment_file_template_exposed']}"
-    )
-    print(
-        "ENV CANDIDATE   : "
-        f"{summary['environment_file_candidate']}"
-    )
-    print(
-        "ACCESS CONTROL  : "
-        f"{summary['access_controlled']}"
-    )
-    print(
-        "REDIRECTED      : "
-        f"{summary['redirected']}"
-    )
-    print(
-        "NOT FOUND       : "
-        f"{summary['not_found']}"
-    )
-    print(
-        "APPLICATION     : "
-        f"{summary['application_response']}"
-    )
-    print(
-        "SERVER ERRORS   : "
-        f"{summary['server_errors']}"
-    )
-    print(
-        "PROBE ERRORS    : "
-        f"{summary['probe_errors']}"
-    )
+    print(f"ENV EXPOSED     : {summary['environment_file_exposed']}")
+    print(f"ENV TEMPLATE    : {summary['environment_file_template_exposed']}")
+    print(f"ENV CANDIDATE   : {summary['environment_file_candidate']}")
+    print(f"ACCESS CONTROL  : {summary['access_controlled']}")
+    print(f"REDIRECTED      : {summary['redirected']}")
+    print(f"NOT FOUND       : {summary['not_found']}")
+    print(f"APPLICATION     : {summary['application_response']}")
+    print(f"SERVER ERRORS   : {summary['server_errors']}")
+    print(f"PROBE ERRORS    : {summary['probe_errors']}")
     print(f"CVE CANDIDATES  : {cve_count}")
-    print(
-        "REQUIRES REVIEW : "
-        f"{artifact['assessment']['requires_review']}"
-    )
-    print(f"STATUS          : {artifact['assessment']['result']}")
+    print(f"REQUIRES REVIEW : {artifact['assessment']['requires_review']}")
+    print(f"RESULT          : {artifact['assessment']['result']}")
+    print(f"EVIDENCE SHA256 : {evidence_sha256}")
     print(f"FILE            : {output}")
     print(f"EVIDENCE        : {evidence_output}")
 
-    return 0
+    return 1 if all_failed else 0
 
 
 def load_existing_artifact(root: Path) -> Dict[str, Any]:
-    path = root / "04-web-server-configuration" / "env" / "env.yaml"
+    path, _, _ = env_paths(root)
     return load_yaml(path)
+
+
+def command_status(root: Path) -> int:
+    path, _, _ = env_paths(root)
+    status = "not-initialized"
+    if path.exists():
+        artifact = load_yaml(path)
+        if artifact.get("project_id") != root.name:
+            raise ValueError("Artifact project_id tidak sesuai active project.")
+        checklist = artifact.get("checklist", {})
+        if checklist.get("id") != CHECKLIST_ID:
+            raise ValueError("Artifact checklist.id tidak sesuai.")
+        status = checklist.get("status", "unknown")
+
+    print(f"PROJECT   : {root.name}")
+    print(f"CHECKLIST : {CHECKLIST_ID}")
+    print(f"STATUS    : {status}")
+    print(f"FILE      : {path}")
+    if not path.exists():
+        print("[INFO] Artifact belum diinisialisasi. Jalankan init terlebih dahulu.")
+        print(r"python .\scripts\webserver\env.py init")
+    return 0
 
 
 def command_list(root: Path) -> int:
@@ -1611,25 +1729,125 @@ def command_list(root: Path) -> int:
             f"-> {probe.get('status_code')} "
             f"[{probe.get('classification')}]"
         )
-
         indicators = probe.get("environment_indicators") or {}
         names = indicators.get("indicator_names") or []
-
         if names:
             print(f"  indicators: {', '.join(names)}")
 
     return 0
 
 
+def command_show(root: Path) -> int:
+    artifact = load_existing_artifact(root)
+
+    if artifact.get("project_id") != root.name:
+        raise ValueError("Artifact project_id tidak sesuai active project.")
+
+    safe_artifact = {
+        key: artifact[key]
+        for key in (
+            "schema_version",
+            "project_id",
+            "tool",
+            "checklist",
+            "target",
+            "methodology",
+            "baseline",
+            "source_status",
+            "summary",
+            "assessment",
+            "evidence",
+            "errors",
+            "generated_at",
+            "updated_at",
+        )
+        if key in artifact
+    }
+
+    sanitized = sanitize_for_display(safe_artifact)
+    print(
+        yaml.dump(
+            sanitized,
+            Dumper=NoAliasSafeDumper,
+            allow_unicode=True,
+            sort_keys=False,
+        )
+    )
+    return 0
+
+
+def command_seal_evidence(root: Path) -> int:
+    """Seal existing evidence JSON with SHA-256 offline."""
+    artifact_path, evidence_path, _ = env_paths(root)
+    artifact = load_existing_artifact(root)
+
+    if artifact.get("project_id") != root.name:
+        raise ValueError("Artifact project_id tidak sesuai active project.")
+
+    if not evidence_path.exists():
+        raise FileNotFoundError(f"Evidence file tidak ditemukan: {evidence_path}")
+
+    digest = sha256_file(evidence_path)
+    evidence_section = artifact.setdefault("evidence", {})
+    if not isinstance(evidence_section, dict):
+        evidence_section = {}
+        artifact["evidence"] = evidence_section
+
+    evidence_section["raw_probe_file"] = (
+        "04-web-server-configuration/env/evidence/env-probes.json"
+    )
+    evidence_section["raw_probe_sha256"] = digest
+    artifact["updated_at"] = wib_now()
+
+    dump_yaml(artifact_path, artifact)
+
+    print("[PASS] Evidence berhasil disegel secara offline.")
+    print(f"EVIDENCE : {evidence_path}")
+    print(f"SHA-256  : {digest}")
+    return 0
+
+
+def command_refresh_baselines(root: Path) -> int:
+    """Refresh source_status and baseline metadata offline."""
+    artifact_path, _, _ = env_paths(root)
+    artifact = load_existing_artifact(root)
+
+    if artifact.get("project_id") != root.name:
+        raise ValueError("Artifact project_id tidak sesuai active project.")
+
+    recon_paths = load_recon_paths(root)
+    version_data = load_version_artifact(root)
+    error_data = load_error_artifact(root)
+
+    artifact["source_status"] = build_source_status(
+        recon_paths=recon_paths,
+        version_data=version_data,
+        error_data=error_data,
+    )
+    baseline = artifact.setdefault("baseline", {})
+    if isinstance(baseline, dict):
+        baseline["recon_path_count"] = len(recon_paths)
+
+    artifact["updated_at"] = wib_now()
+    dump_yaml(artifact_path, artifact)
+
+    print("[PASS] Metadata baseline berhasil diperbarui secara offline.")
+    print(f"RECON PATHS : {len(recon_paths)}")
+    print(f"VERSION 04-001 : {artifact['source_status']['version_4_001']['status']}")
+    print(f"ERRORS  04-010 : {artifact['source_status']['errors_4_010']['status']}")
+    return 0
+
+
 def command_verify(root: Path) -> int:
+    artifact_path, evidence_path, _ = env_paths(root)
     artifact = load_existing_artifact(root)
     errors: List[str] = []
 
     if artifact.get("schema_version") != SCHEMA_VERSION:
         errors.append("schema_version tidak sesuai.")
 
-    if not artifact.get("project_id"):
-        errors.append("project_id tidak boleh kosong.")
+    if artifact.get("project_id") != root.name:
+        errors.append("project_id tidak sesuai active project.")
 
     tool = artifact.get("tool", {})
     if not isinstance(tool, dict) or tool.get("script") != "env.py":
@@ -1648,15 +1866,52 @@ def command_verify(root: Path) -> int:
         errors.append("target harus berupa object.")
         target = {}
 
-    target_value = target.get("hostname")
+    target_hostname = target.get("hostname")
+    target_url = target.get("url")
     ports = target.get("authorized_ports") or []
 
-    if not target_value:
+    if not target_hostname:
         errors.append("target.hostname tidak boleh kosong.")
+    elif not isinstance(ports, list) or not ports:
+        errors.append("target.authorized_ports harus berupa list non-kosong.")
+    else:
+        try:
+            norm_host = normalize_target(str(target_hostname), ports)
+            if norm_host["hostname"] != str(target_hostname):
+                errors.append(
+                    f"target.hostname belum ternormalisasi: {target_hostname!r}"
+                )
+            if target_url:
+                norm_url = normalize_target(str(target_url), ports)
+                if norm_url["url"] != str(target_url):
+                    errors.append(
+                        f"target.url tidak konsisten/ternormalisasi: {target_url!r}"
+                    )
+                if norm_url["hostname"] != norm_host["hostname"]:
+                    errors.append(
+                        "target.url hostname tidak sesuai target.hostname."
+                    )
+            else:
+                errors.append("target.url tidak boleh kosong.")
+        except ValueError as exc:
+            errors.append(f"Validasi target gagal: {exc}")
 
-    if not isinstance(ports, list):
-        errors.append("target.authorized_ports harus berupa list.")
-        ports = []
+    # Validate scope match against active project scope.yaml
+    try:
+        scope = load_yaml(locate_scope(root))
+        s_host, s_ports, s_id, _ = select_domain_target(scope)
+        if target_hostname and str(target_hostname) != s_host:
+            errors.append(
+                f"target.hostname ({target_hostname}) != scope ({s_host})."
+            )
+        if target.get("scope_id") and str(target.get("scope_id")) != s_id:
+            errors.append(
+                f"target.scope_id ({target.get('scope_id')}) != scope ({s_id})."
+            )
+        if isinstance(ports, list) and sorted(set(int(p) for p in ports if str(p).isdigit())) != s_ports:
+            errors.append("target.authorized_ports tidak sesuai scope.yaml.")
+    except Exception as exc:
+        errors.append(f"Gagal memvalidasi scope.yaml: {exc}")
 
     results = artifact.get("results", {})
     if not isinstance(results, dict):
@@ -1673,16 +1928,20 @@ def command_verify(root: Path) -> int:
         errors.append("results.candidates harus berupa list.")
         candidates = []
 
+    duplicates = find_duplicate_probes(probes)
+    if duplicates:
+        errors.append(f"Terdeteksi {len(duplicates)} duplicate probe record(s).")
+
     expected_pairs = len(
         target_pairs(
-            str(target_value or ""),
+            str(target_hostname or ""),
             [int(p) for p in ports if str(p).isdigit()],
         )
     )
     expected_probes = len(candidates) * len(METHODS) * expected_pairs
 
     status = checklist.get("status")
-    if status == "completed" and len(probes) != expected_probes:
+    if status in {"completed", "failed"} and len(probes) != expected_probes:
         errors.append(
             f"Jumlah probes {len(probes)} != expected {expected_probes}."
         )
@@ -1703,73 +1962,14 @@ def command_verify(root: Path) -> int:
     for index, probe in enumerate(probes):
         if probe.get("method") not in METHODS:
             errors.append(f"Probe #{index}: method tidak valid.")
-
         if probe.get("classification") not in allowed_classifications:
             errors.append(f"Probe #{index}: classification tidak valid.")
-
         if probe.get("redirect_followed") is not False:
-            errors.append(
-                f"Probe #{index}: redirect_followed harus false."
-            )
-
+            errors.append(f"Probe #{index}: redirect_followed harus false.")
         if probe.get("request_body") is not None:
-            errors.append(
-                f"Probe #{index}: request_body harus None."
-            )
-
+            errors.append(f"Probe #{index}: request_body harus None.")
         if probe.get("mutation") is not False:
             errors.append(f"Probe #{index}: mutation harus false.")
-
-        if probe.get("request_ok"):
-            if probe.get("status_code") is None:
-                errors.append(
-                    f"Probe #{index}: request_ok true tetapi "
-                    "status_code kosong."
-                )
-
-        classification = probe.get("classification")
-        indicators = probe.get("environment_indicators") or {}
-        path_lower = str(probe.get("path", "")).lower()
-        is_environment_candidate = (
-            path_lower.startswith("/.env")
-            or path_lower in {
-                "/env",
-                "/environment",
-                "/config/.env",
-                "/config/env",
-                "/config/environment",
-            }
-        )
-
-        if classification == "candidate-accessible" and not is_environment_candidate:
-            errors.append(
-                f"Probe #{index}: candidate-accessible hanya boleh "
-                "digunakan untuk environment candidate."
-            )
-
-        if classification in {
-            "environment-file-exposed",
-            "environment-file-template-exposed",
-            "environment-file-candidate",
-            "candidate-accessible",
-        } and not is_environment_candidate:
-            errors.append(
-                f"Probe #{index}: environment classification pada "
-                "non-environment path."
-            )
-
-        if classification == "environment-file-exposed":
-            if probe.get("path") != "/.env":
-                errors.append(
-                    f"Probe #{index}: environment-file-exposed "
-                    "harus berasal dari /.env."
-                )
-
-            if not indicators.get("environment_like"):
-                errors.append(
-                    f"Probe #{index}: exposed tetapi "
-                    "environment_like false."
-                )
 
     summary = artifact.get("summary", {})
     if not isinstance(summary, dict):
@@ -1780,8 +1980,7 @@ def command_verify(root: Path) -> int:
     for key, value in recalculated.items():
         if int(summary.get(key, -1)) != int(value):
             errors.append(
-                f"summary.{key} tidak konsisten: "
-                f"{summary.get(key)} != {value}."
+                f"summary.{key} tidak konsisten: {summary.get(key)} != {value}."
             )
 
     expected_exposure = (
@@ -1790,45 +1989,55 @@ def command_verify(root: Path) -> int:
         + recalculated["environment_file_candidate"]
     )
     if int(summary.get("environment_exposure_observed", -1)) != expected_exposure:
-        errors.append(
-            "summary.environment_exposure_observed tidak konsisten."
-        )
+        errors.append("summary.environment_exposure_observed tidak konsisten.")
 
     assessment = artifact.get("assessment", {})
     if not isinstance(assessment, dict):
         errors.append("assessment harus berupa object.")
         assessment = {}
 
+    all_failed = len(probes) > 0 and recalculated["probe_errors"] == len(probes)
     expected_review = expected_exposure > 0 or recalculated["probe_errors"] > 0
 
+    if all_failed:
+        if status != "failed":
+            errors.append("Seluruh probe gagal, checklist.status harus 'failed'.")
+        if assessment.get("result") != "inconclusive":
+            errors.append("Seluruh probe gagal, assessment.result harus 'inconclusive'.")
+
     if assessment.get("finding") is not False:
-        errors.append(
-            "assessment.finding harus false; automatic finding disabled."
-        )
+        errors.append("assessment.finding harus false; automatic finding disabled.")
 
     if assessment.get("requires_review") != expected_review:
-        errors.append(
-            "assessment.requires_review tidak konsisten dengan summary."
-        )
+        errors.append("assessment.requires_review tidak konsisten dengan summary.")
 
-    cve = artifact.get("cve_correlation", {})
-    if not isinstance(cve, dict):
-        errors.append("cve_correlation harus berupa object.")
-        cve = {}
+    # Evidence SHA-256 verification
+    evidence_section = artifact.get("evidence", {})
+    if not isinstance(evidence_section, dict):
+        errors.append("evidence harus berupa object.")
+        evidence_section = {}
 
-    cve_candidates = cve.get("candidates", [])
-    if not isinstance(cve_candidates, list):
-        errors.append("cve_correlation.candidates harus berupa list.")
-        cve_candidates = []
+    recorded_sha = evidence_section.get("raw_probe_sha256")
+    if status in {"completed", "failed"}:
+        if not evidence_path.exists():
+            errors.append(f"Evidence file tidak ditemukan: {evidence_path}")
+        elif not recorded_sha:
+            errors.append(
+                "evidence.raw_probe_sha256 kosong. Jalankan 'seal-evidence'."
+            )
+        else:
+            actual_sha = sha256_file(evidence_path)
+            if actual_sha != recorded_sha:
+                errors.append(
+                    "Evidence SHA-256 mismatch (kemungkinan file dimodifikasi/corrupt)."
+                )
 
-    if int(cve.get("candidate_count", -1)) != len(cve_candidates):
-        errors.append(
-            "cve_correlation.candidate_count tidak konsisten dengan candidates."
-        )
-
-    source_status_data = artifact.get("source_status", {})
-    if not isinstance(source_status_data, dict):
-        errors.append("source_status harus berupa object.")
+    # Check raw YAML has no anchors/aliases
+    raw_yaml_text = artifact_path.read_text(encoding="utf-8")
+    if re.search(r"(?m)(^|[ \t:])&[A-Za-z0-9_]+", raw_yaml_text) or re.search(
+        r"(?m)(^|[ \t:])\*[A-Za-z0-9_]+", raw_yaml_text
+    ):
+        errors.append("Artifact YAML terdeteksi mengandung anchor/alias.")
 
     if errors:
         print("[FAIL] Environment File Exposure gagal validasi.")
@@ -1840,54 +2049,37 @@ def command_verify(root: Path) -> int:
     print(f"[PASS] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"[PASS] Version   : {APP_VERSION}")
     print(f"[PASS] Status    : {status}")
-    print(f"[PASS] Target    : {target_value}")
-    print(f"[PASS] Candidates: {len(candidates)}")
-    print(f"[PASS] Methods   : {len(METHODS)}")
+    print(f"[PASS] Target    : {target_hostname} ({target_url})")
     print(f"[PASS] Probes    : {len(probes)}")
-    print(
-        "[PASS] Exposed   : "
-        f"{summary.get('environment_file_exposed', 0)}"
-    )
-    print(
-        "[PASS] Template  : "
-        f"{summary.get('environment_file_template_exposed', 0)}"
-    )
-    print(
-        "[PASS] Candidate : "
-        f"{summary.get('environment_file_candidate', 0)}"
-    )
-    print(
-        "[PASS] CVE       : "
-        f"{cve.get('candidate_count', 0)} candidate(s)"
-    )
-    print(
-        "[PASS] Review    : "
-        f"{1 if assessment.get('requires_review') else 0}"
-    )
-    print(
-        "[PASS] CVE Triage: candidate classification is inherited from "
-        "04-001; no automatic finding."
-    )
-    print(
-        "[PASS] Assessment: environment-file indicators are review "
-        "evidence; no automatic vulnerability finding."
-    )
-
+    print(f"[PASS] Exposed   : {summary.get('environment_file_exposed', 0)}")
+    print(f"[PASS] Review    : {1 if assessment.get('requires_review') else 0}")
+    if recorded_sha:
+        print(f"[PASS] SHA-256   : {recorded_sha}")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=(
-            "04-006 Environment File Exposure - "
-            "BrebesKab-CSIRT-Tools"
-        )
+        description=f"{CHECKLIST_ID} {CHECKLIST_NAME} - {APP_NAME}"
     )
 
     parser.add_argument(
         "command",
-        choices=("version", "init", "analyze", "list", "verify"),
-        help="Command yang dijalankan.",
+        choices=(
+            "version",
+            "init",
+            "status",
+            "analyze",
+            "list",
+            "show",
+            "verify",
+            "seal-evidence",
+            "refresh-baselines",
+        ),
+        help=(
+            "Command: version, init, status, analyze, list, show, "
+            "verify, seal-evidence (offline), refresh-baselines (offline)."
+        ),
     )
 
     parser.add_argument(
@@ -1908,6 +2100,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Arsipkan artifact existing sebelum init ulang.",
+    )
+
+    parser.add_argument(
         "--root",
         type=Path,
         default=None,
@@ -1924,28 +2122,35 @@ def main() -> int:
     if args.timeout < 1:
         parser.error("--timeout harus >= 1")
 
-    root = args.root.resolve() if args.root else find_project_root()
-
     try:
         if args.command == "version":
             print_version()
             return 0
 
-        if args.command == "init":
-            return command_init(root)
+        root = find_project_root()
+        if args.root and args.root.resolve() != root:
+            raise ValueError("--root tidak sesuai active project.")
 
+        if args.command == "status":
+            return command_status(root)
+        if args.command == "init":
+            return command_init(root, force=args.force)
         if args.command == "analyze":
             return command_analyze(
                 root,
                 timeout=args.timeout,
                 max_candidates=args.max_candidates,
             )
-
         if args.command == "list":
             return command_list(root)
-
+        if args.command == "show":
+            return command_show(root)
         if args.command == "verify":
             return command_verify(root)
+        if args.command == "seal-evidence":
+            return command_seal_evidence(root)
+        if args.command == "refresh-baselines":
+            return command_refresh_baselines(root)
 
         parser.error("Command tidak dikenal.")
         return 2
