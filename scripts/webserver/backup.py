@@ -55,7 +55,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -69,7 +69,7 @@ except ImportError:
 
 
 APP_NAME = "BrebesKab-CSIRT-Tools"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-004"
 CHECKLIST_NAME = "Backup File Exposure"
@@ -225,7 +225,7 @@ TOOL_TIMEOUT = 120
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=7))).isoformat()
 
 
 def norm_path(value: str) -> str:
@@ -1345,6 +1345,29 @@ def update_cve_candidates(
     }
 
 
+def refresh_baselines(artifact, project_root):
+    for key, field, locator, expected in (
+        ("version", "version_4_001", locate_version_artifact, "04-001"),
+        ("errors", "errors_4_010", locate_errors_artifact, "04-010"),
+    ):
+        path = locator(project_root)
+        reference = path.relative_to(project_root).as_posix() if path else None
+        artifact["baseline"][field] = reference
+        artifact["supporting_evidence"][field] = reference
+        status = "unknown"
+        if path:
+            try:
+                source = load_yaml(path)
+                checklist = source.get("checklist", {})
+                if (source.get("project_id") == artifact.get("project_id")
+                        and checklist.get("id") == expected
+                        and checklist.get("status") == "completed"):
+                    status = "completed"
+            except (OSError, ValueError, AttributeError):
+                pass
+        artifact["source_status"][key] = status
+
+
 def command_version() -> int:
     print(f"{Path(__file__).name} v{APP_VERSION}")
     print(f"Schema: {SCHEMA_VERSION}")
@@ -1390,6 +1413,10 @@ def command_init(project_root: Path) -> int:
         sources,
     )
 
+    refresh_baselines(artifact, project_root)
+    if artifact_path.exists():
+        print("[FAIL] Artifact sudah ada; init tidak menimpa data existing.")
+        return 1
     save_yaml(artifact_path, artifact)
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1547,6 +1574,8 @@ def command_analyze(
         },
     )
 
+    artifact["evidence"]["sha256"] = sha256_bytes(evidence_path.read_bytes())
+    artifact["tool"]["version"] = APP_VERSION
     counts = summarize_probes(probes)
 
     artifact["candidates"] = candidate_items
@@ -1594,11 +1623,7 @@ def command_analyze(
     }
 
     update_cve_candidates(artifact, project_root)
-    artifact["source_status"] = {
-        "version": artifact.get("source_status", {}).get("version", "unknown"),
-        "errors": artifact.get("source_status", {}).get("errors", "unknown"),
-        "recon_directory": "available",
-    }
+    refresh_baselines(artifact, project_root)
     artifact["checklist"]["status"] = "completed"
     artifact["assessment"]["result"] = artifact["assessment"]["classification"]
     artifact["generated_at"] = artifact.get("generated_at", utc_now())
@@ -1655,7 +1680,7 @@ def command_status(project_root: Path) -> int:
     artifact = load_yaml(artifact_path)
     print(f"PROJECT   : {project_root.name}")
     print("CHECKLIST : 04-004")
-    print(f"STATUS    : {artifact.get('status', 'unknown')}")
+    print(f"STATUS    : {artifact.get('checklist', {}).get('status', 'unknown')}")
     print(f"FILE      : {artifact_path}")
     return 0
 
@@ -1754,6 +1779,7 @@ def command_show(project_root: Path) -> int:
     print(f"  Environment   : {target.get('environment', '-')}")
     print(f"  Assessment    : {target.get('assessment_type', '-')}")
     print(f"  Scope ID      : {target.get('scope_id', '-')}")
+    print(f"  Scope source  : {target.get('scope_reference', '-')}")
     print(
         "  Authorized    : "
         + ", ".join(str(p) for p in target.get("authorized_ports", []))
@@ -1857,6 +1883,7 @@ def command_show(project_root: Path) -> int:
     print("EVIDENCE")
     print(f"  Raw probes    : {evidence.get('raw_probe_file', '-')}")
     print(f"  Retained      : {evidence.get('raw_evidence_retained', '-')}")
+    print(f"  SHA-256       : {evidence.get('sha256', 'not-recorded')}")
     print(f"  Redaction     : {evidence.get('report_redaction', '-')}")
     print()
     print(f"GENERATED       : {artifact.get('generated_at', '-')}")
@@ -1956,7 +1983,7 @@ def command_verify(project_root: Path) -> int:
     if probe_config.get("methods") != METHODS:
         errors.append("probe.methods tidak sesuai.")
 
-    expected_probe_count = len(candidates) * len(METHODS) * 2
+    expected_probe_count = len(candidates) * len(METHODS) * len(set(probe_ports))
     # Only HTTP/HTTPS are in the active web-server scope.
     if len(probes) != expected_probe_count:
         errors.append(
@@ -2048,8 +2075,21 @@ def command_verify(project_root: Path) -> int:
         errors.append("cve_correlation.status harus completed saat ada candidate.")
 
     evidence_file = evidence_dir / "backup-probes.json"
-    if probes and not evidence_file.exists():
+    if not evidence_file.is_file():
         errors.append("raw evidence backup-probes.json tidak ditemukan.")
+    else:
+        try:
+            raw = evidence_file.read_bytes()
+            stored = artifact.get("evidence", {}).get("sha256")
+            if stored and stored != sha256_bytes(raw):
+                errors.append("SHA-256 evidence tidak sesuai.")
+            if not stored:
+                errors.append("SHA-256 belum tercatat; artifact legacy belum memiliki baseline integritas.")
+            evidence_data = json.loads(raw)
+            if evidence_data.get("probes") != probes or evidence_data.get("target") != hostname or evidence_data.get("checklist") != CHECKLIST_ID:
+                errors.append("Isi evidence tidak konsisten dengan artifact.")
+        except (OSError, ValueError, AttributeError) as exc:
+            errors.append(f"Evidence tidak valid: {exc}")
 
     if errors:
         print("[FAIL] Backup File Exposure gagal validasi.")
@@ -2089,6 +2129,34 @@ def command_verify(project_root: Path) -> int:
     return 0
 
 
+def command_seal_evidence(project_root: Path) -> int:
+    artifact_path, evidence_dir = resolve_artifact_paths(project_root)
+    artifact = load_yaml(artifact_path)
+    if artifact.get("project_id") != project_root.name or artifact.get("checklist", {}).get("id") != CHECKLIST_ID or artifact.get("checklist", {}).get("status") != "completed":
+        raise ValueError("Artifact bukan hasil completed 04-004 project aktif.")
+    raw = (evidence_dir / "backup-probes.json").read_bytes()
+    data = json.loads(raw)
+    probes = artifact.get("probes", [])
+    if not probes or data.get("probes") != probes or artifact.get("results") != probes or data.get("target") != artifact.get("target", {}).get("hostname") or data.get("checklist") != CHECKLIST_ID:
+        raise ValueError("Evidence dan artifact tidak konsisten.")
+    digest = sha256_bytes(raw)
+    evidence = artifact["evidence"]
+    if evidence.get("sha256"):
+        if evidence["sha256"] != digest:
+            raise ValueError("Hash existing berbeda; tidak boleh disegel ulang.")
+        print("[PASS] Hash existing sesuai; tidak ada perubahan.")
+        return 0
+    evidence["sha256"] = digest
+    evidence["sealed_at"] = utc_now()
+    evidence["seal_origin"] = "legacy-offline-consistency-check"
+    refresh_baselines(artifact, project_root)
+    artifact["updated_at"] = utc_now()
+    save_yaml(artifact_path, artifact)
+    print("[PASS] Evidence legacy disegel tanpa network request.")
+    print("[INFO] Hash ini tidak membuktikan integritas sebelum waktu sealing.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="BrebesKab-CSIRT-Tools 04-004 Backup File Exposure"
@@ -2096,14 +2164,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command")
 
-    subparsers.add_parser("version")
-    subparsers.add_parser("init")
+    subparsers.add_parser("version", help="Show script and schema version.")
+    subparsers.add_parser("init", help="Initialize artifact from active project scope.")
     subparsers.add_parser("status", help="Show the current 04-004 artifact status.")
-    subparsers.add_parser("list")
-    subparsers.add_parser("show")
-    subparsers.add_parser("verify")
+    subparsers.add_parser("list", help="List stored observations.")
+    subparsers.add_parser("show", help="Show assessment details.")
+    subparsers.add_parser("seal-evidence", help="Record SHA-256 for consistent legacy evidence offline.")
+    subparsers.add_parser("verify", help="Validate artifact and evidence integrity.")
 
-    analyze = subparsers.add_parser("analyze")
+    analyze = subparsers.add_parser("analyze", help="Run the existing controlled assessment.")
     analyze.add_argument(
         "--discover",
         action="store_true",
@@ -2155,10 +2224,13 @@ def main() -> int:
         if args.command == "show":
             return command_show(project_root)
 
+        if args.command == "seal-evidence":
+            return command_seal_evidence(project_root)
+
         if args.command == "verify":
             return command_verify(project_root)
 
-    except (FileNotFoundError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"[ERROR] {exc}")
         return 1
     except KeyboardInterrupt:
