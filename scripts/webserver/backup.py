@@ -57,6 +57,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
@@ -68,7 +69,7 @@ except ImportError:
 
 
 APP_NAME = "BrebesKab-CSIRT-Tools"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-004"
 CHECKLIST_NAME = "Backup File Exposure"
@@ -248,85 +249,14 @@ def body_fingerprint(data: bytes) -> str:
     return sha256_bytes(normalized)
 
 
+def active_context():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from context import require_active_project
+    return require_active_project()
+
+
 def find_project_root() -> Path:
-    """
-    Resolve the active pentest project from the canonical project context.
-
-    Repository layout:
-        <repository>/
-        ├── .runtime/
-        │   └── active-project.yaml
-        ├── projects/
-        │   └── PENTEST-2026-002/
-        └── scripts/
-            └── webserver/
-                └── backup.py
-
-    The active-project.yaml is stored under .runtime, not in the project
-    directory itself. Its project_path is relative to the repository root,
-    for example:
-        projects/PENTEST-2026-002
-
-    This prevents checklist artifacts such as backup.yaml from being
-    accidentally written to the repository root.
-    """
-    import yaml
-
-    script_path = Path(__file__).resolve()
-    repository_root = script_path.parents[2]
-    active_context = repository_root / ".runtime" / "active-project.yaml"
-
-    if not active_context.is_file():
-        raise FileNotFoundError(
-            f"Active project context tidak ditemukan: {active_context}"
-        )
-
-    try:
-        with active_context.open("r", encoding="utf-8") as handle:
-            data = yaml.safe_load(handle) or {}
-    except yaml.YAMLError as exc:
-        raise ValueError(
-            f"YAML active-project.yaml tidak valid: {active_context}\n{exc}"
-        ) from exc
-
-    if not isinstance(data, dict):
-        raise ValueError(
-            f"Format active-project.yaml harus berupa mapping/object: "
-            f"{active_context}"
-        )
-
-    project_id = str(data.get("project_id", "")).strip()
-    raw_project_path = str(data.get("project_path", "")).strip()
-
-    if not project_id:
-        raise ValueError(
-            f"project_id tidak ditemukan pada active project: {active_context}"
-        )
-
-    if not raw_project_path:
-        raise ValueError(
-            f"project_path tidak ditemukan pada active project: {active_context}"
-        )
-
-    raw_path = Path(raw_project_path)
-    project_root = (
-        raw_path.resolve()
-        if raw_path.is_absolute()
-        else (repository_root / raw_path).resolve()
-    )
-
-    if not project_root.is_dir():
-        raise FileNotFoundError(
-            f"Project aktif tidak ditemukan: {project_root}"
-        )
-
-    if project_root.name != project_id:
-        raise ValueError(
-            "Project ID dan project_path tidak konsisten pada active project. "
-            f"project_id={project_id!r}, project_path={raw_project_path!r}"
-        )
-
-    return project_root
+    return Path(active_context().project_path).resolve()
 
 
 def load_yaml(path: Path) -> Dict[str, Any]:
@@ -376,20 +306,10 @@ def save_json(path: Path, data: Any) -> None:
 
 
 def locate_scope(project_root: Path) -> Path:
-    candidates = [
-        project_root / "01-preparation" / "scope" / "scope.yaml",
-        project_root / "scope" / "scope.yaml",
-    ]
-
-    for path in candidates:
-        if path.exists():
-            return path
-
-    for path in project_root.rglob("scope.yaml"):
-        if "01-preparation" in path.parts or path.parent.name == "scope":
-            return path
-
-    raise FileNotFoundError("scope.yaml tidak ditemukan.")
+    path = project_root / "01-preparation" / "scope" / "scope.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(f"scope.yaml tidak ditemukan: {path}")
+    return path
 
 
 def locate_recon_directory(project_root: Path) -> Path:
@@ -455,36 +375,44 @@ def locate_git_artifact(project_root: Path) -> Optional[Path]:
 
 def extract_in_scope(scope: Dict[str, Any]) -> List[Dict[str, Any]]:
     root = scope.get("scope")
-    if isinstance(root, dict):
-        items = root.get("in_scope")
-        if isinstance(items, list):
-            return [item for item in items if isinstance(item, dict)]
-
-    items = scope.get("in_scope")
-    if isinstance(items, list):
-        return [item for item in items if isinstance(item, dict)]
-
-    return []
+    if not isinstance(root, dict) or not isinstance(root.get("in_scope"), list):
+        raise ValueError("scope.in_scope tidak valid.")
+    return [item for item in root["in_scope"] if isinstance(item, dict)]
 
 
 def resolve_target(project_root: Path) -> Tuple[str, List[int], str, Dict[str, Any]]:
-    scope_path = locate_scope(project_root)
-    scope = load_yaml(scope_path)
+    context = active_context()
+    if Path(context.project_path).resolve() != project_root.resolve():
+        raise ValueError("Project aktif berubah.")
+    scope = load_yaml(locate_scope(project_root))
+    if scope.get("project_id") not in (None, context.project_id):
+        raise ValueError("project_id scope tidak sesuai.")
     items = extract_in_scope(scope)
-
-    domain_items = [
-        item for item in items if str(item.get("type", "")).lower() == "domain"
-    ]
-
-    if not domain_items:
-        raise ValueError("Domain target tidak ditemukan pada scope.")
-
-    item = domain_items[0]
-    target = str(item.get("value", "")).strip()
-    ports = item.get("ports") or [80, 443]
-    ports = [int(p) for p in ports]
-
-    return target, ports, str(item.get("scope_id", "IN-001")), item
+    item = next((i for i in items if i.get("scope_id") == "IN-001"), None)
+    if item is None:
+        item = next((i for i in items if str(i.get("type", "")).lower() == "domain"), None)
+    if item is None:
+        raise ValueError("Target tidak ditemukan pada scope.")
+    raw = str(item.get("value", "")).strip()
+    parsed = urlparse(raw if "://" in raw else "//" + raw)
+    target = parsed.hostname
+    if not target or any(c in target for c in "/\\:@?#") or any(c.isspace() for c in target):
+        raise ValueError("Hostname scope tidak valid.")
+    if parsed.username or parsed.password or parsed.scheme not in ("", "http", "https"):
+        raise ValueError("URL scope tidak valid.")
+    ports = sorted({int(p) for p in (item.get("ports") or []) if str(p) in ("80", "443")})
+    if not ports:
+        raise ValueError("Scope tidak memiliki port web 80/443.")
+    if parsed.port is not None and parsed.port not in ports:
+        raise ValueError("Port URL tidak diotorisasi.")
+    if parsed.scheme and (parsed.port or (443 if parsed.scheme == "https" else 80)) not in ports:
+        raise ValueError("Scheme URL tidak sesuai port scope.")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Scope URL terbatas pada path; modul ini memerlukan scope root.")
+    item = dict(item)
+    item["target_url"] = raw if parsed.scheme else f"{'https' if 443 in ports else 'http'}://{target}/"
+    item.update(application=context.application, environment=context.environment, assessment_type=context.assessment_type)
+    return target, ports, str(item.get("scope_id", "")), item
 
 
 def extract_recon_paths(data: Dict[str, Any]) -> List[str]:
@@ -623,7 +551,7 @@ def build_initial_artifact(
         "target": {
             "application": application,
             "hostname": target,
-            "url": f"https://{target}/",
+            "url": scope_item["target_url"],
             "environment": environment,
             "assessment_type": assessment_type,
             "authorized_ports": ports,
@@ -1492,8 +1420,13 @@ def command_analyze(
         return 1
 
     artifact = load_yaml(artifact_path)
-    target = artifact["target"]["hostname"]
-    ports = [int(p) for p in artifact["target"]["authorized_ports"]]
+    target, ports, scope_id, scope_item = resolve_target(project_root)
+    recorded = artifact["target"]
+    if (artifact.get("project_id") != project_root.name
+            or recorded.get("hostname") != target
+            or sorted(recorded.get("authorized_ports", [])) != ports
+            or recorded.get("scope_id") != scope_id):
+        raise ValueError("Artifact tidak sesuai scope aktif. Periksa artifact sebelum init ulang.")
 
     candidates = artifact.get("candidates", [])
     normalized_candidates: Dict[str, Dict[str, Any]] = {}
@@ -2200,9 +2133,8 @@ def main() -> int:
     if args.command == "version":
         return command_version()
 
-    project_root = find_project_root()
-
     try:
+        project_root = find_project_root()
         if args.command == "init":
             return command_init(project_root)
 
