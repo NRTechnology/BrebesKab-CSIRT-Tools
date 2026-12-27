@@ -830,6 +830,7 @@ def status_cmd() -> None:
         print("[FAIL] Artifact 04-003 belum diinisialisasi.")
         print(f"PROJECT : {project_id}")
         print(f"FILE    : {path}")
+        print("Jalankan terlebih dahulu: python scripts/webserver/default.py init")
         raise typer.Exit(code=1)
 
     data = load_yaml(path)

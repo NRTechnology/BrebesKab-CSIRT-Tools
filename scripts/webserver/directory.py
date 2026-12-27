@@ -195,6 +195,35 @@ def tool_version(command: list[str]) -> Optional[str]:
         return None
 
 
+def extract_hostname(raw_value: str) -> str:
+    """
+    Derive a bare hostname (no scheme, no path, no port) from a scope
+    entry's `value`, regardless of whether it was recorded as a bare
+    hostname/IP (scope type "domain"/"ip") or as a full URL (scope type
+    "url"). This is the fix for the double-scheme URL bug: previously
+    `value` was used verbatim as a hostname, which is only correct for
+    "domain"/"ip" entries, not for "url" entries like
+    "https://bphtb-dev.duckdns.org/".
+    """
+    value = raw_value.strip()
+    if not value:
+        return ""
+
+    # urlparse() only fills in .hostname when an authority ("//...")
+    # section is present, so a bare hostname/IP (no scheme) is given an
+    # explicit "//" prefix before parsing.
+    candidate = value if "//" in value else f"//{value}"
+    parsed = urlparse(candidate)
+    host = parsed.hostname
+
+    if host:
+        return host
+
+    # Last-resort fallback; should not normally be reached for valid
+    # domain/ip/url scope entries.
+    return value.strip("/")
+
+
 def get_scope_context() -> dict[str, Any]:
     data = load_yaml(scope_path())
     block = data.get("scope", {})
@@ -224,9 +253,15 @@ def get_scope_context() -> dict[str, Any]:
     if target is None:
         raise ValueError("Domain target tidak ditemukan pada scope.")
 
-    hostname = str(target.get("value", "")).strip()
-    if not hostname:
+    raw_value = str(target.get("value", "")).strip()
+    if not raw_value:
         raise ValueError("Hostname scope kosong.")
+
+    hostname = extract_hostname(raw_value)
+    if not hostname:
+        raise ValueError(
+            f"Tidak bisa mengekstrak hostname dari scope value: {raw_value!r}"
+        )
 
     ports = []
     for value in target.get("ports", []) or []:
@@ -239,11 +274,21 @@ def get_scope_context() -> dict[str, Any]:
     if not authorized_ports:
         raise ValueError("Scope tidak memiliki port web 80/443.")
 
+    # Preserve the scope entry's own URL (scheme + trailing slash) when it
+    # was recorded as a full URL, instead of always rebuilding it as
+    # "https://<hostname>/" -- that previous hardcoding is exactly what
+    # produced the double-scheme bug once `hostname` carried a full URL.
+    scope_type = str(target.get("type", "")).strip().lower()
+    if scope_type == "url" and raw_value.lower().startswith(("http://", "https://")):
+        target_url = raw_value if raw_value.endswith("/") else raw_value + "/"
+    else:
+        target_url = f"https://{hostname}/"
+
     return {
         "scope_id": str(target.get("scope_id", "IN-001")),
         "hostname": hostname,
         "ports": authorized_ports,
-        "target_url": f"https://{hostname}/",
+        "target_url": target_url,
         "scope_reference": relative_to_repo(scope_path()),
     }
 
