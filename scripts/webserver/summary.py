@@ -27,7 +27,6 @@ Design:
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from collections import Counter
@@ -42,7 +41,7 @@ except ImportError:
     sys.exit(1)
 
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "04-011"
 
@@ -176,8 +175,6 @@ def collect_cve_ids(value: Any, output: set[str]) -> None:
 
     if isinstance(value, dict):
         for key, item in value.items():
-            # Keep scanning the full artifact because different checklist
-            # versions may store CVE data under different keys.
             collect_cve_ids(key, output)
             collect_cve_ids(item, output)
         return
@@ -193,7 +190,6 @@ def count_nested_items(data: dict[str, Any], keys: list[str]) -> int | None:
         if isinstance(value, list):
             return len(value)
         if isinstance(value, dict):
-            # Common pattern: observations/results/items as nested mapping.
             for nested in ("items", "results", "observations", "probes"):
                 nested_value = value.get(nested)
                 if isinstance(nested_value, list):
@@ -202,11 +198,6 @@ def count_nested_items(data: dict[str, Any], keys: list[str]) -> int | None:
 
 
 def extract_counts(data: dict[str, Any]) -> dict[str, int]:
-    """
-    Prefer explicit summary counters used by individual checklist scripts.
-    This function intentionally does not invent counts when the source
-    artifact does not expose them.
-    """
     aliases = {
         "probes": ["probes", "probe_count"],
         "candidates": ["candidates", "candidate_count"],
@@ -470,12 +461,41 @@ def command_version() -> int:
     return 0
 
 
+def command_status() -> int:
+    project_root, active_data = load_active_project()
+    out = output_path(project_root)
+    project_id = str(active_data.get("project_id", project_root.name)).strip()
+
+    status = "not-initialized"
+    completed = 0
+    total = len(CHECKLISTS)
+
+    if out.exists():
+        data, error = read_artifact(out)
+        if error or data is None:
+            status = f"invalid ({error})"
+        else:
+            assessment = data.get("assessment", {})
+            completed = int(assessment.get("completed", 0) or 0)
+            total = int(assessment.get("checklists_total", len(CHECKLISTS)) or len(CHECKLISTS))
+            status = "completed" if completed == total else "initialized"
+
+    print(f"PROJECT   : {project_id}")
+    print(f"CHECKLIST : {CHECKLIST_ID}")
+    print(f"STATUS    : {status}")
+    print(f"PROGRESS  : {completed}/{total} completed")
+    print(f"FILE      : {out}")
+
+    if not out.exists():
+        print("[INFO] Summary artifact belum diinisialisasi. Jalankan init atau analyze terlebih dahulu.")
+        print(r"python .\scripts\webserver\summary.py init")
+    return 0
+
+
 def command_init() -> int:
     project_root, active_data = load_active_project()
     out = output_path(project_root)
 
-    # Init creates a deterministic skeleton from the active project.
-    # It does not probe the target.
     data = {
         "schema_version": SCHEMA_VERSION,
         "summary_version": VERSION,
@@ -636,6 +656,39 @@ def command_list() -> int:
     return 0
 
 
+def command_show() -> int:
+    project_root, _ = load_active_project()
+    out = output_path(project_root)
+
+    if not out.exists():
+        print("[FAIL] Summary artifact belum tersedia. Jalankan init atau analyze terlebih dahulu.")
+        return 1
+
+    data, error = read_artifact(out)
+    if error or data is None:
+        print(f"[FAIL] Summary artifact tidak dapat dibaca: {error}")
+        return 1
+
+    safe_artifact = {
+        key: data[key]
+        for key in (
+            "schema_version",
+            "summary_version",
+            "checklist_id",
+            "project_id",
+            "generated_at",
+            "source",
+            "target",
+            "assessment",
+            "status_distribution",
+            "cve",
+        )
+        if key in data
+    }
+    print(yaml.safe_dump(safe_artifact, allow_unicode=True, sort_keys=False))
+    return 0
+
+
 def command_verify() -> int:
     project_root, _ = load_active_project()
     out = output_path(project_root)
@@ -766,52 +819,44 @@ def command_verify() -> int:
         return 1
 
     print("[PASS] Web Server Summary memenuhi validasi.")
-    print(f"[PASS] Checklist       : {CHECKLIST_ID}")
-    print(f"[PASS] Status           : summary")
+    print(f"[PASS] Checklist        : {CHECKLIST_ID}")
+    print("[PASS] Status           : summary")
     print(f"[PASS] Project          : {data.get('project_id')}")
-    print(
-        f"[PASS] Checklists       : "
-        f"{assessment.get('checklists_total', 0)}"
-    )
+    print(f"[PASS] Checklists       : {assessment.get('checklists_total', 0)}")
     print(f"[PASS] Completed        : {assessment.get('completed', 0)}")
     print(f"[PASS] Incomplete       : {assessment.get('incomplete', 0)}")
-    print(
-        f"[PASS] Requires Review  : "
-        f"{assessment.get('requires_review', 0)}"
-    )
-    print(
-        f"[PASS] Confirmed Finding: "
-        f"{assessment.get('confirmed_findings', 0)}"
-    )
-    print(
-        f"[PASS] CVE Candidates   : "
-        f"{assessment.get('cve_candidate_observations', 0)} observation(s)"
-    )
-    print(
-        f"[PASS] Unique CVE IDs   : "
-        f"{assessment.get('unique_cve_ids', 0)}"
-    )
+    print(f"[PASS] Requires Review  : {assessment.get('requires_review', 0)}")
+    print(f"[PASS] Confirmed Finding: {assessment.get('confirmed_findings', 0)}")
+    print(f"[PASS] CVE Candidates   : {assessment.get('cve_candidate_observations', 0)} observation(s)")
+    print(f"[PASS] Unique CVE IDs   : {assessment.get('unique_cve_ids', 0)}")
     print("[PASS] Network probes   : disabled")
     print("[PASS] Finding creation : disabled")
-    print(
-        "[PASS] CVE Triage       : "
-        "candidate evidence only; no automatic vulnerability finding."
-    )
-    print(
-        "[PASS] Assessment       : "
-        "summary aggregates source artifacts without creating new findings."
-    )
+    print("[PASS] CVE Triage       : candidate evidence only; no automatic vulnerability finding.")
+    print("[PASS] Assessment       : summary aggregates source artifacts without creating new findings.")
 
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "commands:\n"
+        "  version    Menampilkan versi script, schema, dan informasi checklist.\n"
+        "  init       Inisialisasi skeleton webserver-summary.yaml sesuai active project.\n"
+        "  status     Menampilkan status progres agregasi Web Server Configuration saat ini.\n"
+        "  analyze    Mengagregasi artifact 04-001 s.d. 04-010 menjadi webserver-summary.yaml.\n"
+        "  list       Menampilkan ringkasan status setiap checklist (04-001 s.d. 04-010).\n"
+        "  show       Menampilkan ringkasan isi webserver-summary.yaml secara aman.\n"
+        "  verify     Memvalidasi konsistensi webserver-summary.yaml terhadap aturan audit.\n"
+    )
     parser = argparse.ArgumentParser(
-        description="Web Server Configuration artifact summary."
+        description="BrebesKab-CSIRT-Tools - 04-011 Web Server Configuration Summary",
+        epilog=epilog,
+        formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
         "command",
-        choices=("version", "init", "analyze", "list", "verify"),
+        choices=("version", "init", "status", "analyze", "list", "show", "verify"),
+        help="Perintah yang dijalankan (lihat daftar fungsi di bawah).",
     )
     return parser
 
@@ -825,10 +870,14 @@ def main() -> int:
             return command_version()
         if args.command == "init":
             return command_init()
+        if args.command == "status":
+            return command_status()
         if args.command == "analyze":
             return command_analyze()
         if args.command == "list":
             return command_list()
+        if args.command == "show":
+            return command_show()
         if args.command == "verify":
             return command_verify()
     except Exception as exc:
