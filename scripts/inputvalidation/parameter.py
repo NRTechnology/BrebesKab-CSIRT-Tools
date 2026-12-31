@@ -3,8 +3,8 @@
 BrebesKab-CSIRT-Tools
 HTTP Parameter Pollution (HPP)
 
-Checklist : 7-006
-Version   : 1.0.0
+Checklist : 07-006
+Version   : 1.0.2
 Schema    : 1.0
 
 Purpose:
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -47,23 +48,19 @@ import yaml
 
 
 SCRIPT_NAME = "BrebesKab-CSIRT-Tools HTTP Parameter Pollution"
-SCRIPT_VERSION = "1.0.1"
+SCRIPT_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-006"
+CHECKLIST_ID = "07-006"
 CHECKLIST_NAME = "HTTP Parameter Pollution"
 
-PROJECT_ID = "PENTEST-2026-002"
+DEFAULT_PROJECT_ID = "PENTEST-2026-002"
 SCOPE_ID = "IN-001"
+SESSION_PHASE_DIR = "06-authentication"
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT_DIR = ROOT / "projects" / PROJECT_ID
-SCOPE_FILE = PROJECT_DIR / "01-preparation" / "scope" / "scope.yaml"
-SESSION_FILE = PROJECT_DIR / "05-authentication" / "session" / "session.yaml"
-
-ARTIFACT_DIR = PROJECT_DIR / "07-input-validation" / "parameter"
-ARTIFACT_FILE = ARTIFACT_DIR / "parameter.yaml"
-EVIDENCE_DIR = ARTIFACT_DIR / "evidence"
-EVIDENCE_FILE = EVIDENCE_DIR / "parameter-probes.json"
+SCRIPTS_DIR = ROOT / "scripts"
+PROJECTS_DIR = ROOT / "projects"
+ACTIVE_PROJECT_FILE = ROOT / ".runtime" / "active-project.yaml"
 
 MAX_LINKS = 0
 MAX_DEPTH = 5
@@ -123,11 +120,6 @@ def die(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def ensure_dirs() -> None:
-    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-
-
 def read_yaml(path: Path) -> Dict[str, Any]:
     if not path.exists():
         die(f"File tidak ditemukan: {path}")
@@ -155,6 +147,50 @@ def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, ensure_ascii=False)
     path.write_text(text + "\n", encoding="utf-8", newline="\n")
+
+
+def resolve_project_id(arg_project: Optional[str] = None) -> str:
+    if arg_project and str(arg_project).strip():
+        return str(arg_project).strip()
+
+    if ACTIVE_PROJECT_FILE.exists():
+        try:
+            active = yaml.safe_load(ACTIVE_PROJECT_FILE.read_text(encoding="utf-8-sig")) or {}
+            if isinstance(active, dict):
+                pid = str(active.get("project_id") or active.get("id") or "").strip()
+                if pid:
+                    return pid
+                raw_path = str(active.get("project_path") or "").strip()
+                if raw_path:
+                    p = Path(raw_path)
+                    if not p.is_absolute():
+                        p = (ROOT / p).resolve()
+                    if p.exists():
+                        return p.name
+        except Exception:
+            pass
+
+    return DEFAULT_PROJECT_ID
+
+
+def project_paths(project_id: str) -> Dict[str, Path]:
+    project_dir = PROJECTS_DIR / project_id
+    artifact_dir = project_dir / "07-input-validation" / "parameter"
+    evidence_dir = artifact_dir / "evidence"
+    return {
+        "project_dir": project_dir,
+        "scope_file": project_dir / "01-preparation" / "scope" / "scope.yaml",
+        "session_file": project_dir / SESSION_PHASE_DIR / "session" / "session.yaml",
+        "artifact_dir": artifact_dir,
+        "artifact_file": artifact_dir / "parameter.yaml",
+        "evidence_dir": evidence_dir,
+        "evidence_file": evidence_dir / "parameter-probes.json",
+    }
+
+
+def ensure_dirs(paths: Dict[str, Path]) -> None:
+    paths["artifact_dir"].mkdir(parents=True, exist_ok=True)
+    paths["evidence_dir"].mkdir(parents=True, exist_ok=True)
 
 
 def sha256_text(text: str) -> str:
@@ -196,8 +232,8 @@ def same_origin(base_url: str, target_url: str) -> bool:
     )
 
 
-def discover_scope() -> Dict[str, Any]:
-    data = read_yaml(SCOPE_FILE)
+def discover_scope(scope_file: Path) -> Dict[str, Any]:
+    data = read_yaml(scope_file)
     section = data.get("scope") if isinstance(data.get("scope"), dict) else data
     in_scope = section.get("in_scope", []) if isinstance(section, dict) else []
 
@@ -248,14 +284,124 @@ def discover_scope() -> Dict[str, Any]:
     return {}
 
 
-def load_session() -> requests.Session:
-    data = read_yaml(SESSION_FILE)
+def _load_secrets_helper() -> Any:
+    secrets_path = SCRIPTS_DIR / "secrets.py"
+    if not secrets_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("brebes_project_secrets", str(secrets_path))
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
 
-    session_data = data.get("session") if isinstance(data.get("session"), dict) else data
+
+def _decrypt_session_value(ciphertext: str, project_id: str, secrets_mod: Any) -> str:
+    if secrets_mod is None:
+        die("Modul scripts/secrets.py tidak tersedia untuk mendekripsi session.")
+    decrypt_fn = getattr(secrets_mod, "decrypt", None)
+    secrets_err = getattr(secrets_mod, "SecretsError", RuntimeError)
+    if not callable(decrypt_fn):
+        die("Fungsi decrypt() tidak ditemukan pada scripts/secrets.py.")
+    try:
+        return decrypt_fn(ciphertext, project_id=project_id)
+    except secrets_err as exc:
+        die(f"Gagal mendekripsi session value: {exc}")
+    return ""
+
+
+def _select_session_record(data: Dict[str, Any], session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    records = data.get("sessions")
+    if not isinstance(records, list) or not records:
+        return None
+
+    if session_id:
+        wanted = str(session_id).strip().upper()
+        for item in records:
+            if isinstance(item, dict) and str(item.get("session_id", "")).upper() == wanted:
+                return item
+        die(f"Session {session_id} tidak ditemukan pada session.yaml.")
+
+    active_id = str(data.get("active_session_id") or data.get("current_session_id") or "").strip().upper()
+    if active_id:
+        for item in records:
+            if isinstance(item, dict) and str(item.get("session_id", "")).upper() == active_id:
+                return item
+
+    for item in reversed(records):
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "")).lower()
+        auth = item.get("authentication") or {}
+        outcome = str(auth.get("outcome", "")).upper()
+        if status == "active" and outcome == "SUCCESS" and auth.get("value_encrypted"):
+            return item
+    return None
+
+
+def _normalize_cookie_domain(raw_domain: Any, fallback_host: Optional[str]) -> Optional[str]:
+    domain = str(raw_domain or "").strip().lstrip(".").lower()
+    if domain:
+        return domain
+    if fallback_host:
+        return str(fallback_host).strip().lstrip(".").lower()
+    return None
+
+
+def load_session(
+    session_file: Path,
+    project_id: str,
+    fallback_host: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> requests.Session:
+    data = read_yaml(session_file)
+    if data.get("project_id") not in (None, "", project_id):
+        die("project_id pada session.yaml tidak sesuai active project.")
+
     session = requests.Session()
+    session.headers.setdefault("User-Agent", f"BrebesKab-CSIRT-Tools/{CHECKLIST_ID}")
+    session.headers.setdefault("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
 
-    headers = {}
-    cookies = {}
+    # Canonical 06-003 session.yaml schema (same pattern as logout.py)
+    record = _select_session_record(data, session_id=session_id)
+    if record is not None:
+        if str(record.get("status", "")).lower() != "active":
+            die(f"Session {record.get('session_id', '-')} tidak active.")
+        auth = record.get("authentication") or {}
+        if str(auth.get("outcome", "")).upper() != "SUCCESS":
+            die(f"Session {record.get('session_id', '-')} harus memiliki authentication.outcome=SUCCESS.")
+        auth_type = str(auth.get("type", "cookie")).lower()
+        if auth_type != "cookie":
+            die(f"parameter.py saat ini hanya mendukung session type cookie (found: {auth_type}).")
+        cookie_name = auth.get("name")
+        value_encrypted = auth.get("value_encrypted")
+        if not cookie_name or not value_encrypted:
+            die("Session tidak memiliki encrypted cookie value yang lengkap.")
+
+        secrets_mod = _load_secrets_helper()
+        value = _decrypt_session_value(str(value_encrypted), project_id, secrets_mod)
+        hostname = _normalize_cookie_domain(
+            (record.get("target") or {}).get("hostname"),
+            fallback_host,
+        )
+        cookie_path = str(auth.get("path") or "/")
+        try:
+            session.cookies.set(str(cookie_name), value, domain=hostname, path=cookie_path)
+        except Exception:
+            session.cookies.set(str(cookie_name), value, path=cookie_path)
+        value = ""
+        session.cookies.clear_expired_cookies()
+        return session
+
+    # Fallback for legacy/alternate session.yaml shapes
+    session_data = data.get("session") if isinstance(data.get("session"), dict) else data
+    headers: Dict[str, str] = {}
+    cookies: Dict[str, str] = {}
 
     if isinstance(session_data, dict):
         raw_headers = session_data.get("headers", {})
@@ -270,11 +416,14 @@ def load_session() -> requests.Session:
     if headers:
         session.headers.update(headers)
     if cookies:
-        session.cookies.update(cookies)
+        domain = _normalize_cookie_domain(None, fallback_host)
+        for k, v in cookies.items():
+            try:
+                session.cookies.set(k, v, domain=domain, path="/")
+            except Exception:
+                session.cookies.set(k, v, path="/")
 
-    session.headers.setdefault("User-Agent", "BrebesKab-CSIRT-Tools/7-006")
-    session.headers.setdefault("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
-
+    session.cookies.clear_expired_cookies()
     return session
 
 
@@ -635,7 +784,6 @@ def classify_duplicate_behavior(
             "reason": "One or more probe responses unavailable.",
         }
 
-    same_status = same_r.get("status") == base_r.get("status")
     fs_status = fs_r.get("status")
     sf_status = sf_r.get("status")
 
@@ -648,9 +796,6 @@ def classify_duplicate_behavior(
         or fs_hash != sf_hash
     )
 
-    # We can infer a likely parser behavior only when the two different-value
-    # orders produce different responses. This remains behavioral evidence,
-    # never an automatic security finding.
     if order_sensitive:
         behavior = "order_sensitive"
     elif same_body and fs_hash == sf_hash:
@@ -691,7 +836,6 @@ def analyze_candidate(
         value=original,
     )
 
-    # Probe 1: same value duplicated.
     same_url = duplicate_parameter_url(
         candidate["url"],
         parameter,
@@ -707,7 +851,6 @@ def analyze_candidate(
     )
     time.sleep(REQUEST_DELAY_MS / 1000)
 
-    # Probe 2: first -> second.
     first_value = original if original else "BREBES_HPP_A"
     second_value = "BREBES_HPP_B"
 
@@ -726,7 +869,6 @@ def analyze_candidate(
     )
     time.sleep(REQUEST_DELAY_MS / 1000)
 
-    # Probe 3: reverse order.
     second_first_url = duplicate_parameter_url(
         candidate["url"],
         parameter,
@@ -783,8 +925,6 @@ def analyze_candidate(
 
     finding = False
 
-    # Deliberately conservative: no automatic HPP finding is created from
-    # parsing behavior alone. Manual review remains available.
     requires_review = bool(
         classification["requires_review"]
         or any(p["signals"]["body_changed"] for p in probes)
@@ -885,16 +1025,19 @@ def payload_policy() -> Dict[str, Any]:
     }
 
 
-def cmd_version() -> None:
+def cmd_version(args: argparse.Namespace) -> None:
+    _ = args
     print(SCRIPT_NAME)
     print(f"Version   : {SCRIPT_VERSION}")
     print(f"Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Schema    : {SCHEMA_VERSION}")
 
 
-def cmd_init() -> None:
-    ensure_dirs()
-    scope = discover_scope()
+def cmd_init(args: argparse.Namespace) -> None:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    ensure_dirs(paths)
+    scope = discover_scope(paths["scope_file"])
 
     artifact = {
         "schema_version": SCHEMA_VERSION,
@@ -905,7 +1048,7 @@ def cmd_init() -> None:
             "checklist": CHECKLIST_NAME,
         },
         "project": {
-            "project_id": PROJECT_ID,
+            "project_id": project_id,
         },
         "target": {
             "scope_id": scope["scope_id"],
@@ -970,22 +1113,29 @@ def cmd_init() -> None:
         "updated_at": now_iso(),
     }
 
-    write_yaml(ARTIFACT_FILE, artifact)
+    write_yaml(paths["artifact_file"], artifact)
 
     print("[PASS] Parameter artifact siap.")
     print(f"[PASS] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
-    print(f"[PASS] Project   : {PROJECT_ID}")
-    print(f"[PASS] File      : {ARTIFACT_FILE}")
+    print(f"[PASS] Project   : {project_id}")
+    print(f"[PASS] File      : {paths['artifact_file']}")
 
 
-def cmd_crawl() -> None:
-    ensure_dirs()
-    scope = discover_scope()
-    session = load_session()
+def cmd_crawl(args: argparse.Namespace) -> None:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    ensure_dirs(paths)
+    scope = discover_scope(paths["scope_file"])
+    session = load_session(
+        paths["session_file"],
+        project_id=project_id,
+        fallback_host=scope.get("hostname"),
+        session_id=args.session_id,
+    )
 
     candidates, crawl_meta = crawl_application(session, scope)
 
-    artifact = read_yaml(ARTIFACT_FILE) if ARTIFACT_FILE.exists() else {}
+    artifact = read_yaml(paths["artifact_file"]) if paths["artifact_file"].exists() else {}
     artifact["results"] = {
         "status": "crawled",
         "links": crawl_meta["links"],
@@ -1008,25 +1158,32 @@ def cmd_crawl() -> None:
     }
     artifact["updated_at"] = now_iso()
 
-    write_yaml(ARTIFACT_FILE, artifact)
+    write_yaml(paths["artifact_file"], artifact)
 
     print("[PASS] Parameter crawl selesai.")
     print(f"[PASS] Links     : {crawl_meta['links']}")
     print(f"[PASS] Query candidates: {crawl_meta['query_candidates']}")
     print(f"[PASS] GET forms : {crawl_meta['get_forms']}")
     print(f"[PASS] Candidates: {len(candidates)}")
-    print(f"[PASS] File      : {ARTIFACT_FILE}")
+    print(f"[PASS] File      : {paths['artifact_file']}")
 
 
-def cmd_analyze() -> None:
-    ensure_dirs()
-    scope = discover_scope()
-    session = load_session()
+def cmd_analyze(args: argparse.Namespace) -> None:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    ensure_dirs(paths)
+    scope = discover_scope(paths["scope_file"])
+    session = load_session(
+        paths["session_file"],
+        project_id=project_id,
+        fallback_host=scope.get("hostname"),
+        session_id=args.session_id,
+    )
 
-    if not ARTIFACT_FILE.exists():
+    if not paths["artifact_file"].exists():
         die("Artifact belum ada. Jalankan init dan crawl terlebih dahulu.")
 
-    artifact = read_yaml(ARTIFACT_FILE)
+    artifact = read_yaml(paths["artifact_file"])
     candidates = artifact.get("candidates", [])
     if not isinstance(candidates, list) or not candidates:
         die("Candidate belum tersedia. Jalankan crawl terlebih dahulu.")
@@ -1085,7 +1242,7 @@ def cmd_analyze() -> None:
             "version": SCRIPT_VERSION,
             "checklist_id": CHECKLIST_ID,
         },
-        "project_id": PROJECT_ID,
+        "project_id": project_id,
         "target": {
             "scope_id": scope["scope_id"],
             "hostname": scope["hostname"],
@@ -1108,7 +1265,7 @@ def cmd_analyze() -> None:
         "records": records,
     }
 
-    write_json(EVIDENCE_FILE, evidence)
+    write_json(paths["evidence_file"], evidence)
 
     artifact["results"] = {
         "status": "completed",
@@ -1128,12 +1285,12 @@ def cmd_analyze() -> None:
         "http_errors": http_errors,
     }
     artifact["evidence"] = {
-        "file": str(EVIDENCE_FILE),
+        "file": str(paths["evidence_file"]),
         "records": len(records),
     }
     artifact["updated_at"] = completed_at
 
-    write_yaml(ARTIFACT_FILE, artifact)
+    write_yaml(paths["artifact_file"], artifact)
 
     print("[PASS] Parameter analyze selesai.")
     print(f"[PASS] Candidates : {len(records)}")
@@ -1144,13 +1301,15 @@ def cmd_analyze() -> None:
     print(f"[PASS] Findings   : {findings}")
     print(f"[PASS] Review     : {requires_review}")
     print(f"[PASS] HTTP error : {http_errors}")
-    print(f"[PASS] Evidence   : {EVIDENCE_FILE}")
+    print(f"[PASS] Evidence   : {paths['evidence_file']}")
 
 
-def cmd_show() -> None:
-    if not ARTIFACT_FILE.exists():
+def cmd_show(args: argparse.Namespace) -> None:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    if not paths["artifact_file"].exists():
         die("Artifact belum ada.")
-    artifact = read_yaml(ARTIFACT_FILE)
+    artifact = read_yaml(paths["artifact_file"])
 
     print(f"Script     : {artifact.get('script', {}).get('name')}")
     print(f"Version    : {artifact.get('script', {}).get('version')}")
@@ -1179,12 +1338,14 @@ def cmd_show() -> None:
             print(f"{key:20}: {results[key]}")
 
 
-def cmd_status() -> None:
-    if not ARTIFACT_FILE.exists():
+def cmd_status(args: argparse.Namespace) -> None:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    if not paths["artifact_file"].exists():
         print("[INFO] Parameter artifact belum dibuat.")
         return
 
-    artifact = read_yaml(ARTIFACT_FILE)
+    artifact = read_yaml(paths["artifact_file"])
     results = artifact.get("results", {})
 
     print(f"[INFO] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
@@ -1207,16 +1368,21 @@ def verify_utf8_no_bom(path: Path) -> bool:
     return True
 
 
-def verify() -> bool:
+def verify(args: argparse.Namespace) -> bool:
+    project_id = resolve_project_id(args.project)
+    paths = project_paths(project_id)
+    artifact_file = paths["artifact_file"]
+    evidence_file = paths["evidence_file"]
+
     failures: List[str] = []
 
-    if not ARTIFACT_FILE.exists():
+    if not artifact_file.exists():
         failures.append("Artifact parameter.yaml tidak ditemukan.")
         for failure in failures:
             print(f"[FAIL] {failure}")
         return False
 
-    artifact = read_yaml(ARTIFACT_FILE)
+    artifact = read_yaml(artifact_file)
 
     script = artifact.get("script", {})
     project = artifact.get("project", {})
@@ -1230,18 +1396,13 @@ def verify() -> bool:
         failures.append("Version artifact tidak sesuai script.")
     if script.get("checklist_id") != CHECKLIST_ID:
         failures.append("Checklist ID tidak sesuai.")
-    if project.get("project_id") != PROJECT_ID:
+    if project.get("project_id") != project_id:
         failures.append("Project ID tidak sesuai.")
     if target.get("scope_id") != SCOPE_ID:
         failures.append("Scope ID tidak sesuai.")
     if target.get("hostname") != host_from_url(target.get("url", "")):
         failures.append("Hostname target tidak sesuai URL.")
 
-    # Methodology flags are validated according to their intended semantics.
-    # Some controls must explicitly remain false because the tool is
-    # deliberately conservative: duplicate acceptance, response changes,
-    # HTTP errors, and first/last-wins behavior are evidence/manual-review
-    # signals, not automatic HPP findings.
     required_true = [
         "same_origin_only",
         "non_destructive",
@@ -1291,12 +1452,12 @@ def verify() -> bool:
     if not isinstance(candidates, list):
         failures.append("Candidates harus berupa list.")
 
-    if not EVIDENCE_FILE.exists():
+    if not evidence_file.exists():
         failures.append("Evidence parameter-probes.json tidak ditemukan.")
 
-    if EVIDENCE_FILE.exists():
+    if evidence_file.exists():
         try:
-            evidence = json.loads(EVIDENCE_FILE.read_text(encoding="utf-8"))
+            evidence = json.loads(evidence_file.read_text(encoding="utf-8"))
             if evidence.get("script", {}).get("version") != SCRIPT_VERSION:
                 failures.append("Version evidence tidak sesuai.")
             if evidence.get("script", {}).get("checklist_id") != CHECKLIST_ID:
@@ -1321,10 +1482,10 @@ def verify() -> bool:
         except Exception as exc:
             failures.append(f"Evidence JSON tidak valid: {exc}")
 
-    if ARTIFACT_FILE.exists() and not verify_utf8_no_bom(ARTIFACT_FILE):
+    if artifact_file.exists() and not verify_utf8_no_bom(artifact_file):
         failures.append("Artifact bukan UTF-8 tanpa BOM.")
 
-    if EVIDENCE_FILE.exists() and not verify_utf8_no_bom(EVIDENCE_FILE):
+    if evidence_file.exists() and not verify_utf8_no_bom(evidence_file):
         failures.append("Evidence bukan UTF-8 tanpa BOM.")
 
     if failures:
@@ -1334,8 +1495,8 @@ def verify() -> bool:
 
     print("[PASS] Parameter memenuhi validasi.")
     print(f"[PASS] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
-    print(f"[PASS] Project   : {PROJECT_ID}")
-    print(f"[PASS] File      : {ARTIFACT_FILE}")
+    print(f"[PASS] Project   : {project_id}")
+    print(f"[PASS] File      : {artifact_file}")
     print(f"[PASS] Candidates: {len(candidates)}")
     print(f"[PASS] Probes    : {results.get('probes', 0)}")
     print("[PASS] Encoding  : UTF-8 tanpa BOM")
@@ -1347,9 +1508,17 @@ def build_parser() -> argparse.ArgumentParser:
         description=SCRIPT_NAME,
     )
     parser.add_argument(
-        "command",
-        choices=["version", "init", "crawl", "analyze", "show", "status", "verify"],
+        "--project",
+        help="Project ID; default from .runtime/active-project.yaml.",
     )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("version", "init", "crawl", "analyze", "show", "status", "verify"):
+        sp = sub.add_parser(name)
+        if name in ("crawl", "analyze"):
+            sp.add_argument(
+                "--session-id",
+                help="Optional session ID from 06-003 (e.g. S-003).",
+            )
     return parser
 
 
@@ -1366,9 +1535,9 @@ def main() -> int:
     }
 
     if args.command == "verify":
-        return 0 if verify() else 1
+        return 0 if verify(args) else 1
 
-    commands[args.command]()
+    commands[args.command](args)
     return 0
 
 

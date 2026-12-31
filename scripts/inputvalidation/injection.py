@@ -15,8 +15,10 @@ Newly observed arithmetic signals that are not strong enough remain manual-revie
 from __future__ import annotations
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +36,7 @@ SCRIPT_NAME = "BrebesKab-CSIRT-Tools Expression/Template/Parser Injection"
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECTS = ROOT / "projects"
+ACTIVE_PROJECT_FILE = ROOT / ".runtime" / "active-project.yaml"
 
 REQUEST_TIMEOUT = 20
 REQUEST_DELAY_MS = 150
@@ -152,7 +155,37 @@ def evidence_path(project: str) -> Path:
     return PROJECTS / project / "09-input-validation" / "injection" / "evidence" / "injection-probes.json"
 
 
+def read_active_project() -> str | None:
+    if not ACTIVE_PROJECT_FILE.exists():
+        return None
+    try:
+        data = yaml_load(ACTIVE_PROJECT_FILE)
+    except Exception:
+        return None
+
+    project_id = str(data.get("project_id") or data.get("id") or "").strip()
+    raw_path = str(data.get("project_path") or "").strip()
+
+    if raw_path:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = (ROOT / p).resolve()
+        if p.exists():
+            if not project_id:
+                project_id = p.name
+            if (PROJECTS / project_id).exists() or p == (PROJECTS / project_id).resolve():
+                return project_id
+
+    if project_id and (PROJECTS / project_id).exists():
+        return project_id
+    return None
+
+
 def find_project() -> str:
+    active = read_active_project()
+    if active:
+        return active
+
     for p in PROJECTS.glob("*/01-preparation/scope/scope.yaml"):
         try:
             d = yaml_load(p)
@@ -167,6 +200,27 @@ def find_project() -> str:
     raise RuntimeError("Project ID tidak ditemukan.")
 
 
+def resolve_project(arg_project: str | None) -> str:
+    if arg_project and str(arg_project).strip():
+        return str(arg_project).strip()
+    return find_project()
+
+
+def _normalize_scope_type(raw_type: Any, value: str) -> str:
+    typ = str(raw_type or "").strip().lower()
+    if typ in ("domain", "hostname", "url"):
+        return typ
+    if typ in ("fqdn", "host", "dns"):
+        return "hostname"
+    if typ in ("web_application", "web-app", "webapp", "application", "app", "endpoint", "target", "site"):
+        return "url" if re.match(r"^https?://", value, re.I) else "hostname"
+    if re.match(r"^https?://", value, re.I):
+        return "url"
+    if value:
+        return "hostname"
+    return ""
+
+
 def scope(project: str) -> Dict[str, Any]:
     path = PROJECTS / project / "01-preparation" / "scope" / "scope.yaml"
     if not path.exists():
@@ -178,18 +232,19 @@ def scope(project: str) -> Dict[str, Any]:
     if item is None:
         raise ValueError("Scope IN-001 tidak ditemukan.")
     value = item.get("value") or item.get("hostname") or item.get("url")
-    typ = str(item.get("type", "")).lower()
-    ports = item.get("ports") or [80, 443]
-    if typ not in ("domain", "hostname", "url") or not value:
+    raw_str = str(value or "").strip()
+    typ = _normalize_scope_type(item.get("type"), raw_str)
+    ports = item.get("ports") or item.get("authorized_ports") or [80, 443]
+    if typ not in ("domain", "hostname", "url") or not raw_str:
         raise ValueError("Scope IN-001 harus berupa domain/hostname/url.")
-    base = str(value).rstrip("/") if typ == "url" else f"https://{str(value).strip('/')}"
+    base = raw_str.rstrip("/") if (typ == "url" or re.match(r"^https?://", raw_str, re.I)) else f"https://{raw_str.strip('/')}"
     u = urlparse(base)
     if u.scheme not in ("http", "https") or not u.netloc:
         raise ValueError(f"URL scope tidak valid: {base}")
     return {
         "scope_id": "IN-001",
         "type": typ,
-        "value": str(value),
+        "value": raw_str,
         "hostname": u.hostname,
         "url": base,
         "ports": ports,
@@ -197,35 +252,220 @@ def scope(project: str) -> Dict[str, Any]:
     }
 
 
-def session(project: str) -> requests.Session:
+def _load_secrets_helper() -> Any:
+    secrets_path = ROOT / "scripts" / "secrets.py"
+    if not secrets_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("brebes_project_secrets", str(secrets_path))
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _decrypt_session_value(ciphertext: str, project: str, secrets_mod: Any) -> str:
+    if secrets_mod is None:
+        raise RuntimeError("Modul scripts/secrets.py tidak tersedia untuk mendekripsi session.")
+    decrypt_fn = getattr(secrets_mod, "decrypt", None)
+    secrets_err = getattr(secrets_mod, "SecretsError", RuntimeError)
+    if not callable(decrypt_fn):
+        raise RuntimeError("Fungsi decrypt() tidak ditemukan pada scripts/secrets.py.")
+    try:
+        return decrypt_fn(ciphertext, project_id=project)
+    except secrets_err as exc:
+        raise RuntimeError(f"Gagal mendekripsi session value: {exc}") from exc
+
+
+def _select_session_record(data: Dict[str, Any], session_id: str | None = None) -> Dict[str, Any] | None:
+    records = data.get("sessions")
+    if not isinstance(records, list) or not records:
+        return None
+
+    if session_id:
+        wanted = str(session_id).strip().upper()
+        for item in records:
+            if isinstance(item, dict) and str(item.get("session_id", "")).upper() == wanted:
+                return item
+        return None
+
+    active_id = str(data.get("active_session_id") or data.get("current_session_id") or "").strip().upper()
+    if active_id:
+        for item in records:
+            if isinstance(item, dict) and str(item.get("session_id", "")).upper() == active_id:
+                return item
+
+    for item in reversed(records):
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status", "")).lower()
+        auth = item.get("authentication") or {}
+        outcome = str(auth.get("outcome", "")).upper()
+        if status == "active" and outcome == "SUCCESS" and auth.get("value_encrypted"):
+            return item
+    return None
+
+
+def _session_sections(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    sections: List[Dict[str, Any]] = [data]
+    for key in ("session", "authenticated_session", "auth_session", "auth"):
+        sub = data.get(key)
+        if isinstance(sub, dict):
+            sections.append(sub)
+    return sections
+
+
+def _parse_cookie_pairs(cookie_str: str) -> List[Tuple[str, str]]:
+    pairs: List[Tuple[str, str]] = []
+    for part in cookie_str.split(";"):
+        item = part.strip()
+        if not item or "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k:
+            pairs.append((k, v))
+    return pairs
+
+
+def _normalize_cookie_domain(raw_domain: Any, fallback_host: str | None) -> str | None:
+    domain = str(raw_domain or "").strip().lstrip(".").lower()
+    if domain:
+        return domain
+    if fallback_host:
+        return str(fallback_host).strip().lstrip(".").lower()
+    return None
+
+
+def _set_cookie_safe(
+    jar: requests.cookies.RequestsCookieJar,
+    name: str,
+    value: str,
+    domain: str | None = None,
+    path: str = "/",
+) -> None:
+    cookie_path = path or "/"
+    if domain:
+        try:
+            jar.set(name, value, domain=domain, path=cookie_path)
+            return
+        except Exception:
+            pass
+    jar.set(name, value, path=cookie_path)
+
+
+def session(project: str, session_id: str | None = None) -> requests.Session:
     path = PROJECTS / project / "06-authentication" / "session" / "session.yaml"
     if not path.exists():
         raise FileNotFoundError(f"session.yaml tidak ditemukan: {path}")
     d = yaml_load(path)
+    if d.get("project_id") not in (None, "", project):
+        raise ValueError("project_id pada session.yaml tidak sesuai project.")
+
+    secrets_mod = _load_secrets_helper()
+
+    target_host = None
+    try:
+        target_host = scope(project).get("hostname")
+    except Exception:
+        target_host = None
+    fallback_domain = _normalize_cookie_domain(None, target_host)
+
     s = requests.Session()
     s.headers.update({
-        "User-Agent": USER_AGENT,
+        "User-Agent": f"BrebesKab-CSIRT-Tools/{CHECKLIST_ID}",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     })
 
-    headers = d.get("headers")
-    if isinstance(headers, dict):
-        for k, v in headers.items():
-            if v is not None:
-                s.headers[str(k)] = str(v)
+    # Canonical 06-003 session.yaml schema (same pattern as logout.py)
+    record = _select_session_record(d, session_id=session_id)
+    if record is not None:
+        auth = record.get("authentication") or {}
+        auth_type = str(auth.get("type", "cookie")).lower()
+        value_encrypted = auth.get("value_encrypted")
+        cookie_name = auth.get("name")
+        if auth_type == "cookie" and cookie_name and value_encrypted:
+            value = _decrypt_session_value(str(value_encrypted), project, secrets_mod)
+            rec_host = _normalize_cookie_domain(
+                (record.get("target") or {}).get("hostname"),
+                target_host,
+            )
+            cookie_path = str(auth.get("path") or "/")
+            _set_cookie_safe(s.cookies, str(cookie_name), value, domain=rec_host, path=cookie_path)
+            value = ""
+            s.cookies.clear_expired_cookies()
+            return s
 
-    cookies = d.get("cookies")
-    if isinstance(cookies, dict):
-        for k, v in cookies.items():
-            s.cookies.set(str(k), str(v))
-    elif isinstance(cookies, list):
-        for c in cookies:
-            if isinstance(c, dict) and c.get("name") is not None:
-                s.cookies.set(str(c["name"]), str(c.get("value", "")))
+    # Fallback for legacy/alternate session.yaml shapes
+    cookies_loaded = False
+    raw_cookie_header: str | None = None
 
-    cookie_header = d.get("cookie_header") or d.get("cookie")
-    if isinstance(cookie_header, str) and cookie_header.strip():
-        s.headers["Cookie"] = cookie_header.strip()
+    for sec in _session_sections(d):
+        headers = sec.get("headers")
+        if isinstance(headers, dict):
+            for k, v in headers.items():
+                if v is None:
+                    continue
+                key_str = str(k)
+                val_str = str(v)
+                if key_str.lower() == "cookie":
+                    raw_cookie_header = val_str.strip()
+                else:
+                    s.headers[key_str] = val_str
+
+        cookies = sec.get("cookies")
+        if isinstance(cookies, dict):
+            for k, v in cookies.items():
+                if k is None:
+                    continue
+                _set_cookie_safe(s.cookies, str(k), str(v or ""), domain=fallback_domain, path="/")
+                cookies_loaded = True
+        elif isinstance(cookies, list):
+            for c in cookies:
+                if not isinstance(c, dict) or c.get("name") is None:
+                    continue
+                name = str(c["name"])
+                val_str = str(c.get("value", ""))
+                domain = _normalize_cookie_domain(c.get("domain"), target_host)
+                c_path = str(c.get("path") or "/")
+                _set_cookie_safe(s.cookies, name, val_str, domain=domain, path=c_path)
+                cookies_loaded = True
+        elif isinstance(cookies, str) and cookies.strip():
+            for ck, cv in _parse_cookie_pairs(cookies.strip()):
+                _set_cookie_safe(s.cookies, ck, cv, domain=fallback_domain, path="/")
+                cookies_loaded = True
+
+        cookie_header = sec.get("cookie_header") or sec.get("cookie")
+        if isinstance(cookie_header, str) and cookie_header.strip():
+            raw_cookie_header = cookie_header.strip()
+
+        bearer = sec.get("bearer_token") or sec.get("authorization")
+        if isinstance(bearer, str) and bearer.strip() and "Authorization" not in s.headers:
+            token_val = bearer.strip()
+            if not token_val.lower().startswith(("bearer ", "basic ")):
+                token_val = f"Bearer {token_val}"
+            s.headers["Authorization"] = token_val
+
+    if raw_cookie_header:
+        pairs = _parse_cookie_pairs(raw_cookie_header)
+        if pairs:
+            for ck, cv in pairs:
+                _set_cookie_safe(s.cookies, ck, cv, domain=fallback_domain, path="/")
+            cookies_loaded = True
+        elif not cookies_loaded:
+            s.headers["Cookie"] = raw_cookie_header
+
+    if cookies_loaded:
+        for h in list(s.headers.keys()):
+            if h.lower() == "cookie":
+                s.headers.pop(h, None)
+
+    s.cookies.clear_expired_cookies()
     return s
 
 
@@ -417,18 +657,6 @@ def parameter_contexts(
     """
     Keep only response contexts that are structurally tied to the parameter
     currently being tested.
-
-    A numeric result found elsewhere in the response is intentionally not
-    allowed to become automatic expression-evaluation evidence. This removes
-    the previous out-of-context detector behavior while preserving the raw
-    arithmetic signal for manual review.
-
-    The context must contain a direct HTML/DOM-style reference to the tested
-    parameter, such as:
-      name="keyword"
-      id="keyword"
-      data-keyword="..."
-      name='keyword'
     """
     if not parameter:
         return []
@@ -454,9 +682,6 @@ def protected_parameter(parameter: str) -> bool:
     """
     Parameters that are normally security/session/instrumentation values are
     never treated as automatic expression-evaluation context.
-
-    Their arithmetic signals are still preserved as forensic/manual-review
-    notes.
     """
     n = (parameter or "").lower()
     protected_tokens = (
@@ -483,21 +708,6 @@ def strong_expression_evidence(
 ) -> Dict[str, Any]:
     """
     Conservative automatic-evaluation detector.
-
-    IMPORTANT:
-    A newly introduced arithmetic result such as "49" is preserved as a
-    forensic signal, but a result found elsewhere in the response is NOT
-    allowed to become a finding.
-
-    Automatic expression-evaluation evidence requires the expected result to
-    appear inside a response context structurally tied to the parameter being
-    tested. Generic page-wide occurrences, CSRF/session/token values,
-    Debugbar/Kint output, timestamps, counters, and unrelated response
-    content remain manual-review signals only.
-
-    Existing payloads, crawl behavior, request behavior, and evidence are
-    intentionally preserved. This function only narrows the assessment of
-    arithmetic evaluation signals.
     """
     expected_present = bool(expected and expected in body)
     baseline_has_expected = bool(expected and expected in (baseline_body or ""))
@@ -512,9 +722,6 @@ def strong_expression_evidence(
 
     protected = protected_parameter(parameter)
 
-    # Preserve the arithmetic signal for forensic/manual review, but do not
-    # promote it to a finding merely because the expected number appeared
-    # somewhere in a successful response.
     evaluation_signal = bool(
         expected_present
         and not baseline_has_expected
@@ -522,9 +729,6 @@ def strong_expression_evidence(
         and non_error_status
     )
 
-    # Automatic finding is now strictly context-bound.
-    # Security/session/token parameters are explicitly excluded from automatic
-    # evaluation even if their name happens to occur near the expected value.
     contextual_evidence = bool(
         evaluation_signal
         and contextual_contexts
@@ -602,9 +806,6 @@ def assess(r: requests.Response, elapsed: float, p: Dict[str, Any], b: Dict[str,
     expected = p.get("expected")
     baseline_body = br.get("body_sample", "") or ""
 
-    # Only the two known arithmetic probes can produce an automatic finding.
-    # A bare "49" anywhere in the response is NOT sufficient: debug/error
-    # pages can contain unrelated occurrences of the same value.
     evaluation = strong_expression_evidence(
         body=body,
         baseline_body=baseline_body,
@@ -825,7 +1026,7 @@ def cmd_version(_):
 
 
 def cmd_init(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     sc = scope(project)
     path = artifact_path(project)
     save_yaml(path, artifact(project, sc))
@@ -837,10 +1038,10 @@ def cmd_init(a):
 
 
 def cmd_crawl(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     path = artifact_path(project)
     art = yaml_load(path)
-    s = session(project)
+    s = session(project, session_id=a.session_id)
     links, candidates, forms = crawl(s, art["target"]["url"])
     art["candidates"] = candidates
     art["crawl"] = {"links": links, "get_forms": forms}
@@ -861,7 +1062,7 @@ def cmd_crawl(a):
 
 
 def cmd_analyze(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     path = artifact_path(project)
     art = yaml_load(path)
     candidates = art.get("candidates", [])
@@ -869,7 +1070,7 @@ def cmd_analyze(a):
         print("[FAIL] Candidates kosong. Jalankan crawl terlebih dahulu.")
         return 1
 
-    s = session(project)
+    s = session(project, session_id=a.session_id)
     started = now()
     records = [analyze_candidate(s, c) for c in candidates]
     probes = [p for r in records for p in r["probes"]]
@@ -933,13 +1134,13 @@ def cmd_analyze(a):
 
 
 def cmd_show(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     print(yaml.safe_dump(yaml_load(artifact_path(project)), allow_unicode=True, sort_keys=False))
     return 0
 
 
 def cmd_status(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     r = yaml_load(artifact_path(project)).get("results", {})
     print(f"Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Version   : {SCRIPT_VERSION}")
@@ -958,7 +1159,7 @@ def utf8_no_bom(path: Path) -> bool:
 
 
 def cmd_verify(a):
-    project = a.project or find_project()
+    project = resolve_project(a.project)
     path = artifact_path(project)
     errors = []
     if not path.exists():
@@ -1063,14 +1264,17 @@ def cmd_verify(a):
 
 def main():
     p = argparse.ArgumentParser(description=SCRIPT_NAME)
-    p.add_argument("--project", help="Project ID; default auto-detect.")
+    p.add_argument("--project", help="Project ID; default from .runtime/active-project.yaml.")
     sub = p.add_subparsers(dest="command", required=True)
     for name, fn in (
         ("version", cmd_version), ("init", cmd_init), ("crawl", cmd_crawl),
         ("analyze", cmd_analyze), ("show", cmd_show), ("status", cmd_status),
         ("verify", cmd_verify),
     ):
-        sub.add_parser(name).set_defaults(fn=fn)
+        sp = sub.add_parser(name)
+        if name in ("crawl", "analyze"):
+            sp.add_argument("--session-id", help="Optional session ID from 06-003 (e.g. S-003).")
+        sp.set_defaults(fn=fn)
     a = p.parse_args()
     try:
         return int(a.fn(a))
