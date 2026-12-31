@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 BrebesKab-CSIRT-Tools
-Checklist 7-005 - Expression / Template / Parser Injection
+Checklist 09-005 - Expression / Template / Parser Injection
 Version 1.0.7
 
 GET-only, same-origin, authenticated, non-destructive.
@@ -28,7 +28,7 @@ import yaml
 
 SCRIPT_VERSION = "1.0.7"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-005"
+CHECKLIST_ID = "09-005"
 CHECKLIST_NAME = "Expression / Template / Parser Injection"
 SCRIPT_NAME = "BrebesKab-CSIRT-Tools Expression/Template/Parser Injection"
 
@@ -145,11 +145,11 @@ def save_json(path: Path, data: Any) -> None:
 
 
 def artifact_path(project: str) -> Path:
-    return PROJECTS / project / "07-input-validation" / "injection" / "injection.yaml"
+    return PROJECTS / project / "09-input-validation" / "injection" / "injection.yaml"
 
 
 def evidence_path(project: str) -> Path:
-    return PROJECTS / project / "07-input-validation" / "injection" / "evidence" / "injection-probes.json"
+    return PROJECTS / project / "09-input-validation" / "injection" / "evidence" / "injection-probes.json"
 
 
 def find_project() -> str:
@@ -162,7 +162,7 @@ def find_project() -> str:
                     return p.parts[-4]
         except Exception:
             pass
-    for p in PROJECTS.glob("*/05-authentication/session/session.yaml"):
+    for p in PROJECTS.glob("*/06-authentication/session/session.yaml"):
         return p.parts[-4]
     raise RuntimeError("Project ID tidak ditemukan.")
 
@@ -198,7 +198,7 @@ def scope(project: str) -> Dict[str, Any]:
 
 
 def session(project: str) -> requests.Session:
-    path = PROJECTS / project / "05-authentication" / "session" / "session.yaml"
+    path = PROJECTS / project / "06-authentication" / "session" / "session.yaml"
     if not path.exists():
         raise FileNotFoundError(f"session.yaml tidak ditemukan: {path}")
     d = yaml_load(path)

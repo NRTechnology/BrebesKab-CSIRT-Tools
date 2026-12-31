@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 """
@@ -7,7 +7,7 @@ Path Traversal / Directory Traversal Assessment
 
 Script  : traversal.py
 Version : 1.0.3
-Checklist: 7-004 Path Traversal
+Checklist: 09-004 Path Traversal
 
 Lifecycle:
     version
@@ -65,7 +65,7 @@ import yaml
 SCRIPT_NAME = "traversal.py"
 SCRIPT_VERSION = "1.0.3"
 
-CHECKLIST_ID = "7-004"
+CHECKLIST_ID = "09-004"
 CHECKLIST_NAME = "Path Traversal"
 
 MAX_LINKS = 0
@@ -80,7 +80,7 @@ MAX_CONTEXTS = 10
 
 PROJECT_ROOT_NAME = "projects"
 
-ARTIFACT_DIR = Path("07-input-validation") / "traversal"
+ARTIFACT_DIR = Path("09-input-validation") / "traversal"
 ARTIFACT_FILE = ARTIFACT_DIR / "traversal.yaml"
 EVIDENCE_DIR = ARTIFACT_DIR / "evidence"
 EVIDENCE_FILE = EVIDENCE_DIR / "traversal-probes.json"
@@ -246,49 +246,39 @@ def read_text(path: Path) -> str:
         return fh.read()
 
 
-def project_root() -> Path:
+def project_root(project_override: str | None = None) -> Path:
     """
-    Locate project root from .runtime/active-project.yaml.
-
-    Expected:
-        .runtime/active-project.yaml
-
-    Example:
-        project_id: PENTEST-2026-002
+    Locate project root from project_override, .runtime/active-project.yaml,
+    or BREBES_PROJECT_ID.
     """
+    project_id = (project_override or "").strip() or None
 
-    active = Path(".runtime") / "active-project.yaml"
-
-    data = load_yaml(active, {})
-    project_id = None
-
-    if isinstance(data, dict):
-        project_id = (
-            data.get("project_id")
-            or data.get("active_project")
-            or data.get("id")
-        )
+    if not project_id:
+        active = Path(".runtime") / "active-project.yaml"
+        data = load_yaml(active, {})
+        if isinstance(data, dict):
+            project_id = (
+                data.get("project_id")
+                or data.get("active_project")
+                or data.get("id")
+            )
 
     if not project_id:
         env_project = os.environ.get("BREBES_PROJECT_ID")
         if env_project:
-            project_id = env_project
+            project_id = env_project.strip()
 
     if not project_id:
         raise RuntimeError(
             "Project aktif tidak ditemukan. "
-            "Pastikan .runtime/active-project.yaml tersedia."
+            "Pastikan .runtime/active-project.yaml tersedia atau gunakan --project."
         )
 
     root = Path(PROJECT_ROOT_NAME) / str(project_id)
-
     if not root.exists():
-        raise RuntimeError(
-            f"Project directory tidak ditemukan: {root}"
-        )
+        raise RuntimeError(f"Project directory tidak ditemukan: {root}")
 
     return root
-
 
 def project_artifact_path() -> Path:
     return project_root() / ARTIFACT_FILE
@@ -298,18 +288,42 @@ def project_evidence_path() -> Path:
     return project_root() / EVIDENCE_FILE
 
 
-def get_project_data():
-    root = project_root()
+def get_project_data(project_id: str | None = None):
+    root = project_root(project_id)
 
     scope_file = root / "01-preparation" / "scope" / "scope.yaml"
-    session_file = root / "05-authentication" / "session" / "session.yaml"
-    logout_file = root / "05-authentication" / "logout" / "logout.yaml"
+    session_file = root / "06-authentication" / "session" / "session.yaml"
+    logout_file = root / "06-authentication" / "logout" / "logout.yaml"
 
     scope = load_yaml(scope_file, {})
     session = load_yaml(session_file, {})
     logout = load_yaml(logout_file, {})
 
     return root, scope, session, logout
+
+
+def _parse_ports(raw_ports) -> list[int]:
+    if not raw_ports:
+        return [80, 443]
+    if not isinstance(raw_ports, list):
+        raw_ports = [raw_ports]
+    ports = set()
+    for p in raw_ports:
+        if isinstance(p, bool):
+            continue
+        if isinstance(p, int) and 1 <= p <= 65535:
+            ports.add(p)
+        elif isinstance(p, str) and p.strip().isdigit():
+            val = int(p.strip())
+            if 1 <= val <= 65535:
+                ports.add(val)
+        elif isinstance(p, dict):
+            port_val = p.get("port") or p.get("number")
+            if port_val is not None and str(port_val).isdigit():
+                val = int(str(port_val))
+                if 1 <= val <= 65535:
+                    ports.add(val)
+    return sorted(ports) if ports else [80, 443]
 
 
 def discover_target(scope):
@@ -393,16 +407,12 @@ def discover_target(scope):
             )
 
             # IN-001 in this project is authorized for HTTP/HTTPS.
-            if authorized_ports != [80, 443]:
-                raise RuntimeError(
-                    "IN-001 authorized ports tidak sesuai: "
-                    f"{ports!r}"
-                )
-
+            authorized_ports = _parse_ports(ports)
             if scope_type == "url":
                 target = value
             else:
-                target = f"https://{value}"
+                scheme = "http" if authorized_ports == [80] else "https"
+                target = f"{scheme}://{value}"
 
             parsed = urlparse(target)
 
@@ -434,7 +444,7 @@ def discover_target(scope):
                     or "Black Box"
                 ),
                 "scope_id": scope_id,
-                "authorized_ports": [80, 443],
+                "authorized_ports": authorized_ports,
             }
 
     raise RuntimeError(
@@ -1280,7 +1290,7 @@ def make_artifact(target):
         "checklist": {
             "id": CHECKLIST_ID,
             "name": CHECKLIST_NAME,
-            "phase": "07 Input Validation",
+            "phase": "09 Input Validation",
             "focus": (
                 "Controlled Path Traversal assessment against "
                 "discovered same-origin GET parameters and GET-form inputs."
@@ -1308,10 +1318,10 @@ def make_artifact(target):
             ),
             "authenticated_session_required": True,
             "session_source": (
-                "05-authentication/session/session.yaml"
+                "06-authentication/session/session.yaml"
             ),
             "logout_cross_check": (
-                "05-authentication/logout/logout.yaml"
+                "06-authentication/logout/logout.yaml"
             ),
             "session_secret_encryption": (
                 "project Fernet key via scripts/secrets.py"
@@ -1354,10 +1364,10 @@ def make_artifact(target):
                 "01-preparation/scope/scope.yaml"
             ),
             "session_source": (
-                "05-authentication/session/session.yaml"
+                "06-authentication/session/session.yaml"
             ),
             "logout_source": (
-                "05-authentication/logout/logout.yaml"
+                "06-authentication/logout/logout.yaml"
             ),
             "encryption_key_source": (
                 ".runtime/secrets/<PROJECT-ID>/encryption.key"
@@ -2762,6 +2772,14 @@ def main():
     )
 
     parser.add_argument(
+        "-p",
+        "--project",
+        dest="project_id",
+        default=None,
+        help="Override project ID (default: .runtime/active-project.yaml)",
+    )
+
+    parser.add_argument(
         "command",
         choices=[
             "version",
@@ -2776,6 +2794,8 @@ def main():
 
     args = parser.parse_args()
 
+    if getattr(args, "project_id", None):
+        os.environ["BREBES_PROJECT_ID"] = str(args.project_id).strip()
     try:
         if args.command == "version":
             cmd_version()
