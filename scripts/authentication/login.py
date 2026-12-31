@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - Authentication Login
 
-Checklist: 7-002 Authentication Login
+Checklist: 06-002 Authentication Login
 
 Purpose
 -------
@@ -10,7 +10,7 @@ Controlled authentication testing using explicitly authorized test accounts.
 The script supports:
   * discovery of the login form with requests/BeautifulSoup;
   * detection of human-interaction challenges such as Cloudflare Turnstile;
-  * one valid-login attempt using a password supplied interactively at runtime;
+  * one valid-login attempt using authorized credentials resolved via account.py;
   * a bounded failed-login sequence (default: 5 attempts) using one authorized
     account and a generated wrong password;
   * evidence collection without writing passwords to logs/artifacts;
@@ -32,10 +32,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
-import secrets
 import string
 import sys
 import time
@@ -60,18 +60,20 @@ except ImportError:  # pragma: no cover
     PlaywrightTimeoutError = Exception
 
 
-SCRIPT_VERSION = "1.0.8"
+SCRIPT_VERSION = "1.0.9"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-002"
+CHECKLIST_ID = "06-002"
 CHECKLIST_NAME = "Authentication Login"
-PHASE = "07 Authentication"
+PHASE = "06 Authentication"
+PHASE_DIR = "06-authentication"
+INIT_HINT = "Jalankan terlebih dahulu: python scripts/authentication/login.py init"
 DEFAULT_LOGIN_PATH = "/login"
 DEFAULT_FAILED_ATTEMPTS = 5
 DEFAULT_TIMEOUT = 15
 MAX_FAILED_ATTEMPTS = 5
 MAX_BODY_BYTES = 262144
 BODY_SAMPLE_CHARS = 4000
-USER_AGENT = "BrebesKab-CSIRT-Tools/7-002"
+USER_AGENT = "BrebesKab-CSIRT-Tools/06-002"
 
 # Preparation account.py is the authoritative owner of the test-account
 # registry and credential decryption. Do not duplicate its YAML/encryption
@@ -81,7 +83,26 @@ SCRIPTS_DIR = SCRIPT_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+
+def _load_project_secrets() -> Any:
+    """Load scripts/secrets.py under an isolated module name so it never
+    collides with Python's standard-library secrets module."""
+    secrets_path = SCRIPTS_DIR / "secrets.py"
+    if not secrets_path.is_file():
+        raise RuntimeError(f"Modul scripts/secrets.py tidak ditemukan: {secrets_path}")
+    spec = importlib.util.spec_from_file_location("brebes_project_secrets", secrets_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Gagal memuat modul: {secrets_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 try:
+    project_secrets = _load_project_secrets()
+    # Expose scripts/secrets.py temporarily as 'secrets' only while importing
+    # preparation.account, then clean it up so stdlib stays untouched.
+    sys.modules["secrets"] = project_secrets
     from preparation.account import (
         AccountError,
         get_account,
@@ -91,6 +112,15 @@ try:
 except ImportError as exc:  # pragma: no cover
     print(f"[FAIL] Modul preparation.account tidak tersedia: {exc}")
     raise SystemExit(1)
+except Exception as exc:  # pragma: no cover
+    print(f"[FAIL] Gagal inisialisasi scripts/secrets.py: {exc}")
+    raise SystemExit(1)
+finally:
+    if (
+        sys.modules.get("secrets") is not None
+        and getattr(sys.modules["secrets"], "__name__", "") == "brebes_project_secrets"
+    ):
+        sys.modules.pop("secrets", None)
 
 STATUS_SUCCESS = "success"
 STATUS_FAILED = "failed"
@@ -241,7 +271,7 @@ def account_file(project_path: Path) -> Path:
 
 
 def artifact_dir(project_path: Path) -> Path:
-    return project_path / "07-authentication" / "login"
+    return project_path / PHASE_DIR / "login"
 
 
 def artifact_file(project_path: Path) -> Path:
@@ -253,18 +283,7 @@ def evidence_file(project_path: Path) -> Path:
 
 
 def account_items(data: Any) -> list[dict[str, Any]]:
-    """Compatibility helper for the canonical preparation account schema.
-
-    The authoritative schema is owned by preparation/account.py:
-      accounts:
-        - account_id: TA-001
-          credentials:
-            username: <Fernet ciphertext>
-            password: <Fernet ciphertext>
-
-    This helper intentionally does not attempt to interpret encrypted
-    credentials. Runtime credential resolution is delegated to account.py.
-    """
+    """Compatibility helper for the canonical preparation account schema."""
     if not isinstance(data, dict):
         return []
 
@@ -317,16 +336,8 @@ def select_accounts(
     project_path: Path,
     requested_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Select active accounts using preparation/account.py as source of truth.
-
-    No YAML shape, credential field, or encryption key is guessed here.
-    account.py owns:
-      * accounts.yaml loading/validation;
-      * account_id lookup;
-      * active-status handling;
-      * Fernet decryption via secrets.py.
-    """
-    del project_path  # Active project is already resolved by account.py.
+    """Select active accounts using preparation/account.py as source of truth."""
+    del project_path
 
     try:
         raw_accounts = list_accounts()
@@ -393,12 +404,8 @@ def select_accounts(
 
         username = str(credentials.get("username") or "").strip()
         if not username:
-            raise LoginError(
-                f"Username account {aid} hasil decrypt kosong."
-            )
+            raise LoginError(f"Username account {aid} hasil decrypt kosong.")
 
-        # Keep the canonical account metadata and attach the decrypted
-        # username only in memory. Password is intentionally not attached.
         runtime_item = dict(item)
         runtime_item["_resolved_username"] = username
         resolved.append(runtime_item)
@@ -433,7 +440,8 @@ def resolve_account_credentials(account: dict[str, Any]) -> tuple[str, str]:
 
 def random_wrong_password(length: int = 24) -> str:
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*_-+="
-    return "PENTEST-INVALID-" + "".join(secrets.choice(alphabet) for _ in range(length))
+    raw = os.urandom(length)
+    return "PENTEST-INVALID-" + "".join(alphabet[b % len(alphabet)] for b in raw)
 
 
 def sha256_text(value: str) -> str:
@@ -575,7 +583,9 @@ def discover_form(html: str, base_url: str) -> dict[str, Any]:
     username_field = None
     if text_fields:
         preferred = [
-            x for x in text_fields if re.search(r"user|login|email|phone|username|no.?hp", x["name"], re.I)
+            x
+            for x in text_fields
+            if re.search(r"user|login|email|phone|username|no.?hp", x["name"], re.I)
         ]
         username_field = (preferred or text_fields)[0]["name"]
     password_field = password_fields[0]["name"] if password_fields else None
@@ -601,8 +611,6 @@ def redact_request_body(body: Any, sensitive_names: set[str]) -> str:
     else:
         text = str(body)
 
-    # requests normally uses application/x-www-form-urlencoded for this form.
-    # Preserve field names and structure while replacing sensitive values.
     try:
         pairs = parse_qsl(text, keep_blank_values=True)
     except Exception:
@@ -636,8 +644,6 @@ def request_audit(
     if password_field:
         sensitive_names.add(password_field)
 
-    # CSRF and password values are redacted. Username is retained for direct
-    # mapping verification; this is not a password/secret.
     safe_fields: list[dict[str, Any]] = []
     for name, value in data.items():
         if name == password_field or name in sensitive_names:
@@ -681,13 +687,7 @@ def perform_request_audit_only(
     timeout: int,
     debug_request: bool = True,
 ) -> dict[str, Any]:
-    """Prepare the login request for audit without sending the authentication POST.
-
-    This intentionally mirrors the request construction used by request_login():
-    it performs a fresh GET to obtain the current hidden fields/CSRF value, maps
-    the discovered username/password fields, prepares the exact requests request,
-    and stops before session.send(). No authentication attempt is made.
-    """
+    """Prepare the login request for audit without sending the authentication POST."""
     if not form.get("username_field") or not form.get("password_field"):
         raise LoginError(
             "Field username/password tidak dapat diidentifikasi secara aman."
@@ -717,10 +717,6 @@ def perform_request_audit_only(
         raise LoginError("Form login tidak ditemukan saat menyiapkan request audit.")
 
     data: dict[str, str] = {}
-
-    # Keep this construction identical to request_login(): hidden/submit
-    # values are copied from the current form, then username/password are
-    # mapped to the discovered field names.
     for element in selected.find_all("input"):
         name = str(element.get("name") or "").strip()
         if not name:
@@ -736,23 +732,13 @@ def perform_request_audit_only(
     data[form["password_field"]] = password
 
     if form["method"] == "get":
-        prepared_request = requests.Request(
-            "GET",
-            form["action"],
-            params=data,
-        )
+        prepared_request = requests.Request("GET", form["action"], params=data)
     else:
-        prepared_request = requests.Request(
-            "POST",
-            form["action"],
-            data=data,
-        )
+        prepared_request = requests.Request("POST", form["action"], data=data)
 
     prepared = session.prepare_request(prepared_request)
     audit = request_audit(prepared, data, form)
 
-    # Explicit safety marker: this function never calls session.send(),
-    # session.post(), or session.get() against the form action.
     audit["request_sent"] = False
     audit["authentication_attempt"] = False
     audit["audit_only"] = True
@@ -800,13 +786,6 @@ def request_login(
         raise LoginError("Field username/password tidak dapat diidentifikasi secara aman.")
 
     data: dict[str, str] = {}
-    # Preserve hidden fields and submit values discovered from the login form.
-    for field in form["fields"]:
-        if field["type"] in {"hidden", "submit"} and field.get("value_present"):
-            # The actual value is intentionally not stored by discover_form.
-            # Re-fetch the form to preserve hidden CSRF data in the caller.
-            pass
-
     response_get = session.get(page_url, allow_redirects=False, timeout=timeout)
     soup = BeautifulSoup(response_get.text, "html.parser")
     forms = soup.find_all("form")
@@ -836,20 +815,10 @@ def request_login(
     request_audit_data: dict[str, Any] | None = None
     started = time.perf_counter()
     try:
-        # Prepare the exact request first so --debug-request can prove the
-        # actual field mapping that requests is about to transmit.
         if form["method"] == "get":
-            prepared_request = requests.Request(
-                "GET",
-                form["action"],
-                params=data,
-            )
+            prepared_request = requests.Request("GET", form["action"], params=data)
         else:
-            prepared_request = requests.Request(
-                "POST",
-                form["action"],
-                data=data,
-            )
+            prepared_request = requests.Request("POST", form["action"], data=data)
 
         prepared = session.prepare_request(prepared_request)
         request_audit_data = request_audit(prepared, data, form)
@@ -926,7 +895,9 @@ def classify_login_response(
         return "rate-limited"
     if indicators["lockout"]:
         return "account-lockout-indicated"
-    if indicators["authenticated_marker"] or (300 <= status < 400 and any(x in lower_location for x in ("dashboard", "home", "logout"))):
+    if indicators["authenticated_marker"] or (
+        300 <= status < 400 and any(x in lower_location for x in ("dashboard", "home", "logout"))
+    ):
         return "authenticated-or-success-indicated"
     if status in {401, 403} or indicators["login_error"]:
         return "authentication-rejected"
@@ -939,13 +910,8 @@ def classify_login_response(
     return "other"
 
 
-
 def correlate_cves(project_path: Path) -> dict[str, Any]:
-    """Carry forward only authentication-relevant CVE candidates from 04-001.
-
-    A candidate is traceability evidence only. It is never converted into a
-    finding by this script.
-    """
+    """Carry forward only authentication-relevant CVE candidates from 04-001."""
     version_path = project_path / "04-web-server-configuration" / "version" / "version.yaml"
     result: dict[str, Any] = {
         "source": "04-web-server-configuration/version/version.yaml",
@@ -1003,6 +969,7 @@ def correlate_cves(project_path: Path) -> dict[str, Any]:
     result["candidate_count"] = len(candidates)
     result["candidates"] = candidates
     return result
+
 
 def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -1104,7 +1071,7 @@ def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[st
             "note": "No authentication finding is asserted automatically.",
         },
         "evidence": {
-            "login_probes": "07-authentication/login/evidence/login-probes.json",
+            "login_probes": f"{PHASE_DIR}/login/evidence/login-probes.json",
         },
         "errors": [],
         "notes": [
@@ -1212,7 +1179,6 @@ def get_login_page(session: requests.Session, login_url: str, timeout: int) -> d
 
 
 def _xpath_literal(value: str) -> str:
-    """Return a safe XPath string literal for arbitrary field names."""
     if "'" not in value:
         return f"'{value}'"
     if '"' not in value:
@@ -1222,7 +1188,6 @@ def _xpath_literal(value: str) -> str:
 
 
 def _browser_fill_field(page: Any, field_name: str, value: str) -> bool:
-    """Fill one input field by its HTML name without logging the value."""
     name = str(field_name or "").strip()
     if not name:
         return False
@@ -1243,11 +1208,6 @@ def _prefill_browser_credentials(
     username: str,
     password: str,
 ) -> dict[str, Any]:
-    """Prefill authorized credentials in the browser only.
-
-    The credentials remain in memory and are never returned in the result,
-    printed, or written to evidence.
-    """
     form = form or {}
     username_field = str(form.get("username_field") or "").strip()
     password_field = str(form.get("password_field") or "").strip()
@@ -1255,8 +1215,6 @@ def _prefill_browser_credentials(
     username_filled = _browser_fill_field(page, username_field, username)
     password_filled = _browser_fill_field(page, password_field, password)
 
-    # Conservative fallbacks for pages where the discovered form metadata
-    # is incomplete but the DOM still exposes standard input types.
     if not username_filled:
         try:
             candidates = page.locator(
@@ -1290,6 +1248,30 @@ def _prefill_browser_credentials(
     }
 
 
+def _launch_browser(pw: Any, headless: bool) -> Any:
+    """Launch a normal browser context for manual human-interaction handoff.
+
+    Note: We intentionally avoid overriding User-Agent with a tool string and
+    disable the automation banner/flag so manual verification works normally.
+    The challenge itself is never bypassed.
+    """
+    args = ["--disable-blink-features=AutomationControlled"]
+    if not headless:
+        args.append("--start-maximized")
+
+    launch_kwargs: dict[str, Any] = {
+        "headless": headless,
+        "args": args,
+        "ignore_default_args": ["--enable-automation"],
+    }
+    if not headless:
+        try:
+            return pw.chromium.launch(channel="chrome", **launch_kwargs)
+        except Exception:
+            pass
+    return pw.chromium.launch(**launch_kwargs)
+
+
 def playwright_human_interaction(
     login_url: str,
     timeout: int,
@@ -1299,16 +1281,6 @@ def playwright_human_interaction(
     password: str = "",
     account_id_value: str = "",
 ) -> dict[str, Any]:
-    """Detect/render human interaction without solving or bypassing it.
-
-    When a human-interaction challenge is detected, Chromium is opened in
-    headed/emulated-browser mode. Authorized username/password values are
-    automatically prefilled into the login form, but the challenge itself is
-    never solved or bypassed programmatically.
-
-    The browser remains open until the assessor presses ENTER in the terminal.
-    No credential values are returned, printed, or written to evidence.
-    """
     if sync_playwright is None:
         return {
             "available": False,
@@ -1339,16 +1311,10 @@ def playwright_human_interaction(
     browser = None
     try:
         with sync_playwright() as pw:
-            # If requests already detected the challenge, go directly to the
-            # visible browser handoff. Otherwise perform a headless detection
-            # first and only open a visible browser when a challenge appears.
-            browser = pw.chromium.launch(headless=not interactive)
-            page = browser.new_page(
-                viewport={"width": 1366, "height": 900},
-                user_agent=USER_AGENT,
-            )
+            browser = _launch_browser(pw, headless=not interactive)
+            page = browser.new_page(no_viewport=True)
             page.goto(login_url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(1500)
 
             html = page.content()
             detected = detect_turnstile_html(html)
@@ -1385,23 +1351,16 @@ def playwright_human_interaction(
                 result["classification"] = "human-interaction-required"
 
                 if not interactive:
-                    # The first browser was headless. Close it and hand off to
-                    # a visible Chromium emulator only after challenge detection.
                     browser.close()
-                    browser = pw.chromium.launch(headless=False)
-                    page = browser.new_page(
-                        viewport={"width": 1366, "height": 900},
-                        user_agent=USER_AGENT,
-                    )
+                    browser = _launch_browser(pw, headless=False)
+                    page = browser.new_page(no_viewport=True)
                     page.goto(
                         login_url,
                         wait_until="domcontentloaded",
                         timeout=timeout * 1000,
                     )
-                    page.wait_for_timeout(1000)
+                    page.wait_for_timeout(1500)
 
-                    # Re-check the visible browser DOM because the challenge
-                    # may be dynamically rendered by Cloudflare/JavaScript.
                     html = page.content()
                     detected = detect_turnstile_html(html)
                     result.update(
@@ -1424,18 +1383,11 @@ def playwright_human_interaction(
                 else:
                     result["browser_mode"] = "headed-browser-emulator"
 
-                # Prefill only the explicitly authorized account credentials.
-                # This is form filling, not challenge solving or bypass.
-                prefill = _prefill_browser_credentials(
-                    page,
-                    form,
-                    username,
-                    password,
-                )
+                prefill = _prefill_browser_credentials(page, form, username, password)
                 result.update(prefill)
 
                 print("[INFO] Human interaction terdeteksi.")
-                print("[INFO] Berpindah ke browser emulator Chromium.")
+                print("[INFO] Berpindah ke browser emulator (tanpa custom User-Agent).")
                 if result["credentials_prefilled"]:
                     print("[INFO] Username dan password test account otomatis dimasukkan.")
                 else:
@@ -1463,7 +1415,6 @@ def playwright_human_interaction(
             except Exception:
                 pass
 
-    # Never expose the actual credential values through the returned object.
     return result
 
 
@@ -1528,7 +1479,13 @@ def summarize_assessment(
     )
 
 
-def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int, debug_request: bool = False, request_audit_only: bool = False) -> int:
+def cmd_analyze(
+    account_id_value: str | None,
+    failed_attempts: int,
+    timeout: int,
+    debug_request: bool = False,
+    request_audit_only: bool = False,
+) -> int:
     repo = project_root_from_script()
     context = runtime_context(repo)
     project = context["project_path"]
@@ -1539,10 +1496,11 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
     if failed_attempts < 0 or failed_attempts > MAX_FAILED_ATTEMPTS:
         raise LoginError(f"failed_attempts harus 0-{MAX_FAILED_ATTEMPTS}.")
 
-    accounts = select_accounts(project, account_id_value)
     path = artifact_file(project)
     if not path.exists():
-        raise LoginError("login.yaml belum ada. Jalankan command init terlebih dahulu.")
+        raise LoginError(f"login.yaml belum ada. {INIT_HINT}")
+
+    accounts = select_accounts(project, account_id_value)
     artifact = load_yaml(path)
     if not isinstance(artifact, dict):
         raise LoginError("login.yaml bukan object YAML.")
@@ -1559,10 +1517,6 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
     session = build_session()
     login_page = get_login_page(session, login_url, timeout)
 
-    # Resolve the first selected authorized account in memory so that if the
-    # browser-side probe discovers a dynamically rendered challenge, the
-    # visible Chromium handoff can still prefill the same authorized account.
-    # The password is cleared immediately after the browser handoff.
     browser_account = accounts[0]
     browser_account_id = account_id(browser_account)
     browser_username, browser_password = resolve_account_credentials(browser_account)
@@ -1581,16 +1535,8 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
     browser_password = ""
 
     evidence: list[dict[str, Any]] = [
-        {
-            "type": "login-page",
-            "timestamp": utc_now(),
-            **login_page,
-        },
-        {
-            "type": "browser-human-interaction-detection",
-            "timestamp": utc_now(),
-            **browser,
-        },
+        {"type": "login-page", "timestamp": utc_now(), **login_page},
+        {"type": "browser-human-interaction-detection", "timestamp": utc_now(), **browser},
     ]
 
     valid_results: list[dict[str, Any]] = []
@@ -1632,25 +1578,15 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
                     "timestamp": utc_now(),
                 }
             )
-            evidence.append(
-                {
-                    "type": "login-request-audit-only",
-                    **audit_result,
-                }
-            )
+            evidence.append({"type": "login-request-audit-only", **audit_result})
 
-        # Audit-only is an observation/verification operation, not an
-        # authentication attempt. It must not be classified as a login finding.
         artifact["checklist"]["status"] = "completed"
         artifact["cve_correlation"] = correlate_cves(project)
         artifact["target"]["url"] = target["url"]
         artifact["target"]["hostname"] = target["hostname"]
         artifact["target"]["assessment_type"] = context["assessment_type"]
         artifact["target"]["login_path"] = DEFAULT_LOGIN_PATH
-        artifact["source_status"] = {
-            "scope": "completed",
-            "account": "completed",
-        }
+        artifact["source_status"] = {"scope": "completed", "account": "completed"}
         artifact["results"] = {
             "accounts_selected": len(accounts),
             "accounts": [
@@ -1663,17 +1599,13 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
                 for x in accounts
             ],
             "login_page": {
-                key: value
-                for key, value in login_page.items()
-                if key not in {"body_sample"}
+                key: value for key, value in login_page.items() if key not in {"body_sample"}
             },
             "controlled_failed_attempts": [],
             "valid_login": [],
             "human_interaction": browser,
             "request_audit_only": [
-                item
-                for item in evidence
-                if item.get("type") == "login-request-audit-only"
+                item for item in evidence if item.get("type") == "login-request-audit-only"
             ],
             "probe_count": len(evidence),
         }
@@ -1722,7 +1654,6 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
             safe_user = redact_username(username)
             print(f"[STEP] Valid login test: {aid} ({safe_user})")
             resolved_username, valid_password = resolve_account_credentials(account)
-            # Use the authoritative decrypted username as well as the password.
             username = resolved_username
             safe_user = redact_username(username)
             result = request_login(
@@ -1752,7 +1683,6 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
 
             print(f"[STEP] Controlled failed-login test: {aid} ({failed_attempts} attempts)")
             for attempt in range(1, failed_attempts + 1):
-                # A fresh Session keeps each attempt independent while remaining bounded.
                 result = request_login(
                     build_session(),
                     login_page.get("form") or {},
@@ -1798,10 +1728,7 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
     artifact["target"]["hostname"] = target["hostname"]
     artifact["target"]["assessment_type"] = context["assessment_type"]
     artifact["target"]["login_path"] = DEFAULT_LOGIN_PATH
-    artifact["source_status"] = {
-        "scope": "completed",
-        "account": "completed",
-    }
+    artifact["source_status"] = {"scope": "completed", "account": "completed"}
     artifact["results"] = {
         "accounts_selected": len(accounts),
         "accounts": [
@@ -1814,9 +1741,7 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
             for x in accounts
         ],
         "login_page": {
-            key: value
-            for key, value in login_page.items()
-            if key not in {"body_sample"}
+            key: value for key, value in login_page.items() if key not in {"body_sample"}
         },
         "controlled_failed_attempts": failed_results,
         "valid_login": valid_results,
@@ -1830,11 +1755,11 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
             1 for x in valid_results if x.get("classification") == "authenticated-or-success-indicated"
         ),
         "failed_attempts_executed": len(failed_results),
-        "failed_attempts_blocked": (
-            len(accounts) * failed_attempts if human_required else 0
-        ),
+        "failed_attempts_blocked": len(accounts) * failed_attempts if human_required else 0,
         "rate_limited": sum(1 for x in failed_results if x.get("classification") == "rate-limited"),
-        "lockout_indicated": sum(1 for x in failed_results if x.get("classification") == "account-lockout-indicated"),
+        "lockout_indicated": sum(
+            1 for x in failed_results if x.get("classification") == "account-lockout-indicated"
+        ),
         "human_interaction_required": human_required,
         "requires_review": requires_review,
         "finding": finding,
@@ -1850,7 +1775,7 @@ def cmd_analyze(account_id_value: str | None, failed_attempts: int, timeout: int
     dump_json(evidence_file(project), evidence)
     dump_yaml(path, artifact)
 
-    print(f"[PASS] Authentication Login analysis completed.")
+    print("[PASS] Authentication Login analysis completed.")
     print(f"RESULT          : {assessment_result}")
     print(f"VALID LOGIN     : {len(valid_results)}")
     print(f"FAILED ATTEMPTS : {len(failed_results)}")
@@ -1867,7 +1792,7 @@ def cmd_list() -> int:
     context = runtime_context(repo)
     path = artifact_file(context["project_path"])
     if not path.exists():
-        print(f"[INFO] Artifact belum ada: {path}")
+        print(f"[INFO] Artifact belum ada: {path}. {INIT_HINT}")
         return 0
     artifact = load_yaml(path)
     summary = artifact.get("summary", {})
@@ -1900,7 +1825,7 @@ def cmd_show() -> int:
     context = runtime_context(repo)
     path = artifact_file(context["project_path"])
     if not path.exists():
-        print(f"[INFO] Artifact belum ada: {path}")
+        print(f"[INFO] Artifact belum ada: {path}. {INIT_HINT}")
         return 0
     print(f"PROJECT: {context['project_id']}")
     print(f"FILE   : {path}")
@@ -1925,6 +1850,7 @@ def cmd_status() -> int:
         print("HUMAN CHALLENGE  : False")
         print("REQUIRES REVIEW  : False")
         print("FINDING          : False")
+        print(f"INFO             : {INIT_HINT}")
         return 0
 
     artifact = load_yaml(path)
@@ -1955,7 +1881,7 @@ def cmd_verify() -> int:
     errors: list[str] = []
 
     if not path.exists():
-        errors.append(f"Artifact tidak ditemukan: {path}")
+        errors.append(f"Artifact tidak ditemukan: {path}. {INIT_HINT}")
     else:
         artifact = load_yaml(path)
         if artifact.get("schema_version") != SCHEMA_VERSION:
@@ -1976,11 +1902,15 @@ def cmd_verify() -> int:
         if "controlled_failed_attempts" not in results:
             errors.append("results.controlled_failed_attempts tidak tersedia.")
         summary = artifact.get("summary", {})
-        if bool(summary.get("finding", False)) is not bool(artifact.get("assessment", {}).get("finding", False)):
+        if bool(summary.get("finding", False)) is not bool(
+            artifact.get("assessment", {}).get("finding", False)
+        ):
             errors.append("summary.finding dan assessment.finding tidak konsisten.")
 
         failed = results.get("controlled_failed_attempts", [])
-        if isinstance(failed, list) and len(failed) > MAX_FAILED_ATTEMPTS * max(1, int(results.get("accounts_selected", 1))):
+        if isinstance(failed, list) and len(failed) > MAX_FAILED_ATTEMPTS * max(
+            1, int(results.get("accounts_selected", 1))
+        ):
             errors.append("Jumlah failed-login attempts melebihi batas maksimum.")
 
         evidence = evidence_file(project)
@@ -2007,9 +1937,11 @@ def cmd_remove() -> int:
     context = runtime_context(repo)
     path = artifact_dir(context["project_path"])
     if not path.exists():
-        print("[INFO] Authentication Login belum ada.")
+        print(f"[INFO] Authentication Login belum ada. {INIT_HINT}")
         return 0
-    confirm = input("Hapus seluruh data Authentication Login untuk project aktif? [y/N]: ").strip().lower()
+    confirm = input(
+        "Hapus seluruh data Authentication Login untuk project aktif? [y/N]: "
+    ).strip().lower()
     if confirm != "y":
         print("[INFO] Dibatalkan.")
         return 0
@@ -2020,17 +1952,18 @@ def cmd_remove() -> int:
 
 def print_help() -> None:
     print(
-        "BrebesKab-CSIRT-Tools - Authentication Login\n"
+        f"BrebesKab-CSIRT-Tools - {CHECKLIST_NAME}\n"
         "\n"
         "Checklist:\n"
-        "  7-002 Authentication Login\n"
+        f"  {CHECKLIST_ID} {CHECKLIST_NAME}\n"
+        f"  Phase: {PHASE} ({PHASE_DIR})\n"
         "\n"
         "Usage:\n"
         "  python scripts/authentication/login.py version\n"
         "  python scripts/authentication/login.py init\n"
         "  python scripts/authentication/login.py analyze\n"
         "  python scripts/authentication/login.py analyze --account-id TA-001\n"
-        "  python scripts/authentication/login.py analyze --failed-attempts 5\n"
+        "  python scripts/authentication/login.py analyze --failed-attempts 5 --timeout 15\n"
         "  python scripts/authentication/login.py analyze --account-id TA-001 --debug-request\n"
         "  python scripts/authentication/login.py analyze --account-id TA-001 --request-audit-only --debug-request\n"
         "  python scripts/authentication/login.py list\n"
@@ -2038,11 +1971,20 @@ def print_help() -> None:
         "  python scripts/authentication/login.py status\n"
         "  python scripts/authentication/login.py verify\n"
         "  python scripts/authentication/login.py remove\n"
+        "  python scripts/authentication/login.py --help\n"
+        "\n"
+        "Options (for analyze):\n"
+        "  --account-id ID         ID test account aktif pada accounts.yaml (opsional; default semua active)\n"
+        f"  --failed-attempts N     Jumlah percobaan login gagal (0..{MAX_FAILED_ATTEMPTS}, default: {DEFAULT_FAILED_ATTEMPTS})\n"
+        f"  --timeout SEC           Timeout HTTP request dalam detik (default: {DEFAULT_TIMEOUT})\n"
+        "  --debug-request         Tampilkan mapping request login yang sudah disanitasi; password/CSRF tidak ditampilkan\n"
+        "  --request-audit-only    Siapkan dan audit request login tanpa mengirim POST/authentication attempt\n"
+        "  -h, --help              Tampilkan bantuan ini\n"
         "\n"
         "Design:\n"
         "  - Uses only active authorized accounts from 01-preparation/account/accounts.yaml.\n"
-        "  - Valid password is resolved through preparation/account.py and never stored.\n"
-        "  - Failed-login testing uses one generated wrong password and max 5 attempts/account.\n"
+        "  - Valid password is resolved through preparation/account.py (scripts/secrets.py) and never stored.\n"
+        f"  - Failed-login testing uses one generated wrong password and max {MAX_FAILED_ATTEMPTS} attempts/account.\n"
         "  - No password wordlist, password spraying, username enumeration, or unrestricted brute force.\n"
         "  - Cloudflare Turnstile/CAPTCHA is detected but never bypassed; when detected, Chromium browser emulator is opened for manual interaction.\n"
         "  - The selected authorized test account username/password is auto-filled in the browser; credential values are never logged or persisted.\n"
@@ -2054,6 +1996,7 @@ def print_help() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -2078,7 +2021,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "version":
@@ -2086,7 +2029,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init":
             return cmd_init()
         if args.command == "analyze":
-            return cmd_analyze(args.account_id, args.failed_attempts, args.timeout, args.debug_request, args.request_audit_only)
+            return cmd_analyze(
+                args.account_id,
+                args.failed_attempts,
+                args.timeout,
+                args.debug_request,
+                args.request_audit_only,
+            )
         if args.command == "list":
             return cmd_list()
         if args.command == "show":

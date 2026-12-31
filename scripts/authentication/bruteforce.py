@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - Authentication Brute-Force Protection
 
-Checklist: 7-001 Brute-Force / Rate-Limit Protection
+Checklist: 06-001 Brute-Force / Rate-Limit Protection
 
 Purpose
 -------
@@ -63,9 +63,11 @@ except ImportError as exc:  # pragma: no cover
 
 SCRIPT_VERSION = "1.0.0"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-001"
+CHECKLIST_ID = "06-001"
 CHECKLIST_NAME = "Brute-Force / Rate-Limit Protection"
-PHASE = "07 Authentication"
+PHASE = "06 Authentication"
+PHASE_DIR = "06-authentication"
+INIT_HINT = "Jalankan terlebih dahulu: python scripts/authentication/bruteforce.py init"
 DEFAULT_LOGIN_PATH = "/login"
 DEFAULT_TIMEOUT = 15
 DEFAULT_FAILED_ATTEMPTS = 5
@@ -74,7 +76,7 @@ DEFAULT_DELAY_SECONDS = 1.0
 MAX_DELAY_SECONDS = 10.0
 MAX_BODY_BYTES = 262144
 BODY_SAMPLE_CHARS = 4000
-USER_AGENT = "BrebesKab-CSIRT-Tools/7-001"
+USER_AGENT = "BrebesKab-CSIRT-Tools/06-001"
 
 HUMAN_INTERACTION_PATTERNS = [
     r"cloudflare turnstile",
@@ -254,7 +256,7 @@ def target_from_scope(scope: dict[str, Any]) -> dict[str, Any]:
 
 
 def artifact_dir(project_path: Path) -> Path:
-    return project_path / "07-authentication" / "bruteforce"
+    return project_path / PHASE_DIR / "bruteforce"
 
 
 def artifact_file(project_path: Path) -> Path:
@@ -297,18 +299,31 @@ def load_account(account_id: str, context: dict[str, Any]) -> dict[str, Any]:
 
 
 def decrypt_username(encrypted_username: str, project_id: str) -> str:
+    import importlib.util
+
     scripts_dir = Path(__file__).resolve().parents[1]
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
+
+    secrets_path = scripts_dir / "secrets.py"
+    if not secrets_path.is_file():
+        raise BruteForceError(f"Modul scripts/secrets.py tidak ditemukan: {secrets_path}")
+
+    spec = importlib.util.spec_from_file_location("brebes_project_secrets", secrets_path)
+    if spec is None or spec.loader is None:
+        raise BruteForceError(f"Gagal memuat modul: {secrets_path}")
+
+    project_secrets = importlib.util.module_from_spec(spec)
     try:
-        from secrets import SecretsError, decrypt
-    except ImportError as exc:
-        raise BruteForceError(f"Modul scripts.secrets tidak tersedia: {exc}") from exc
+        spec.loader.exec_module(project_secrets)
+    except Exception as exc:
+        raise BruteForceError(f"Gagal inisialisasi scripts/secrets.py: {exc}") from exc
 
     try:
-        username = decrypt(encrypted_username, project_id=project_id)
-    except SecretsError as exc:
+        username = project_secrets.decrypt(encrypted_username, project_id=project_id)
+    except project_secrets.SecretsError as exc:
         raise BruteForceError("Username test account tidak dapat didecrypt dengan project key.") from exc
+
     if not username:
         raise BruteForceError("Username test account hasil decrypt kosong.")
     return username
@@ -553,7 +568,6 @@ def perform_failed_attempts(
                 break
 
             password_field = "password"
-            # Re-read the form to preserve actual field names without logging values.
             page = session.get(login_url, timeout=timeout, allow_redirects=False)
             if human_interaction_state(page)["detected"]:
                 human_interaction_observed = True
@@ -639,8 +653,6 @@ def perform_failed_attempts(
                 break
 
             if response.status_code in {401, 403}:
-                # Authentication rejection alone does not prove rate limiting;
-                # continue only within the strict maximum bound.
                 continue
 
         else:
@@ -648,7 +660,6 @@ def perform_failed_attempts(
                 stop_reason = "Maximum bounded failed-login attempts reached without observed protection."
                 result = "REVIEW"
     finally:
-        # Do not keep session cookies beyond the bounded test.
         session.close()
 
     summary = {
@@ -825,7 +836,7 @@ def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[st
             "reason": "Belum dilakukan testing.",
         },
         "evidence": {
-            "path": "07-authentication/bruteforce/evidence/bruteforce-probes.json",
+            "path": f"{PHASE_DIR}/bruteforce/evidence/bruteforce-probes.json",
             "password_logged": False,
             "plaintext_password_persisted": False,
             "csrf_logged": False,
@@ -846,12 +857,13 @@ def initial_artifact(context: dict[str, Any], target: dict[str, Any]) -> dict[st
 def cmd_version() -> int:
     print(f"BrebesKab-CSIRT-Tools bruteforce.py v{SCRIPT_VERSION}")
     print(f"Checklist: {CHECKLIST_ID} {CHECKLIST_NAME}")
+    print(f"Phase    : {PHASE} ({PHASE_DIR})")
     print(f"Schema   : {SCHEMA_VERSION}")
     print("Method   : bounded failed-login assessment + human-interaction stop policy")
     print("Storage  : bruteforce.yaml + bruteforce-probes.json; password/CSRF/session values never persisted")
     print("Limit    : maximum 5 failed attempts using one authorized account and one generated invalid password")
     print("Client   : requests.Session; redirects disabled; strict stop conditions")
-    print("Human   : Turnstile/CAPTCHA/human interaction = PASS and stop; no bypass")
+    print("Human    : Turnstile/CAPTCHA/human interaction = PASS and stop; no bypass")
     print("CVE      : secondary correlation only; version match != vulnerability")
     return 0
 
@@ -879,6 +891,12 @@ def cmd_analyze(account_id: str | None, attempts: int, timeout: int, delay: floa
         raise BruteForceError(f"delay harus 0..{MAX_DELAY_SECONDS} detik.")
 
     context = runtime_context()
+    path = artifact_file(context["project_path"])
+    if not path.exists():
+        raise BruteForceError(
+            f"Artifact {CHECKLIST_ID} belum diinisialisasi: {path}. {INIT_HINT}"
+        )
+
     scope = load_yaml(locate_scope(context["project_path"]))
     target = target_from_scope(scope)
     if 443 not in target["authorized_ports"] and 80 not in target["authorized_ports"]:
@@ -896,11 +914,12 @@ def cmd_analyze(account_id: str | None, attempts: int, timeout: int, delay: floa
     discovery = discover_login_form(session, login_url, timeout)
     session.close()
 
-    path = artifact_file(context["project_path"])
     evidence_path = evidence_file(context["project_path"])
-    data = load_yaml(path) if path.exists() else initial_artifact(context, target)
+    data = load_yaml(path)
 
     data["tool"]["version"] = SCRIPT_VERSION
+    data["checklist"]["id"] = CHECKLIST_ID
+    data["checklist"]["phase"] = PHASE
     data["checklist"]["status"] = "completed"
     data["target"]["hostname"] = target["hostname"]
     data["target"]["url"] = target["url"]
@@ -970,7 +989,7 @@ def cmd_analyze(account_id: str | None, attempts: int, timeout: int, delay: floa
         "reason": summary["stop_reason"],
     }
     data["evidence"] = {
-        "path": "07-authentication/bruteforce/evidence/bruteforce-probes.json",
+        "path": f"{PHASE_DIR}/bruteforce/evidence/bruteforce-probes.json",
         "password_logged": False,
         "plaintext_password_persisted": False,
         "csrf_logged": False,
@@ -1004,7 +1023,7 @@ def cmd_analyze(account_id: str | None, attempts: int, timeout: int, delay: floa
     dump_json(evidence_path, evidence)
 
     print(f"Assessment result : {summary['result']}")
-    print(f"Finding           : FALSE")
+    print("Finding           : FALSE")
     print(f"Requires review   : {'YES' if summary['requires_review'] else 'NO'}")
     print(f"[PASS] Evidence   : {evidence_path}")
     return 0
@@ -1014,7 +1033,7 @@ def cmd_show() -> int:
     context = runtime_context()
     path = artifact_file(context["project_path"])
     if not path.exists():
-        print("[INFO] Brute-Force / Rate-Limit Protection belum ada.")
+        print(f"[INFO] Brute-Force / Rate-Limit Protection belum ada. {INIT_HINT}")
         return 0
     data = load_yaml(path)
     print(yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False))
@@ -1025,7 +1044,7 @@ def cmd_status() -> int:
     context = runtime_context()
     path = artifact_file(context["project_path"])
     if not path.exists():
-        print("[INFO] Status: not initialized")
+        print(f"[INFO] Status: not initialized. {INIT_HINT}")
         return 0
     data = load_yaml(path)
     summary = data.get("summary", {})
@@ -1042,7 +1061,7 @@ def cmd_list() -> int:
     context = runtime_context()
     path = artifact_file(context["project_path"])
     if not path.exists():
-        print("[INFO] Brute-Force / Rate-Limit Protection belum ada.")
+        print(f"[INFO] Brute-Force / Rate-Limit Protection belum ada. {INIT_HINT}")
         return 0
     data = load_yaml(path)
     summary = data.get("summary", {})
@@ -1059,12 +1078,11 @@ def cmd_verify() -> int:
     errors: list[str] = []
 
     if not path.exists():
-        errors.append(f"Artifact tidak ditemukan: {path}")
-        if errors:
-            print("[FAIL] Brute-Force / Rate-Limit Protection belum memenuhi validasi.")
-            for error in errors:
-                print(f"  - {error}")
-            return 1
+        errors.append(f"Artifact tidak ditemukan: {path}. {INIT_HINT}")
+        print("[FAIL] Brute-Force / Rate-Limit Protection belum memenuhi validasi.")
+        for error in errors:
+            print(f"  - {error}")
+        return 1
 
     try:
         data = load_yaml(path)
@@ -1077,9 +1095,11 @@ def cmd_verify() -> int:
     if data.get("project_id") != context["project_id"]:
         errors.append("project_id artifact tidak sesuai active project.")
     if data.get("tool", {}).get("version") != SCRIPT_VERSION:
-        errors.append(f"tool.version tidak sesuai script. Expected {SCRIPT_VERSION}; Found {data.get('tool', {}).get('version')}")
+        errors.append(
+            f"tool.version tidak sesuai script. Expected {SCRIPT_VERSION}; Found {data.get('tool', {}).get('version')}"
+        )
     if data.get("checklist", {}).get("id") != CHECKLIST_ID:
-        errors.append("checklist.id tidak sesuai.")
+        errors.append(f"checklist.id tidak sesuai. Expected {CHECKLIST_ID}; Found {data.get('checklist', {}).get('id')}")
     if data.get("checklist", {}).get("name") != CHECKLIST_NAME:
         errors.append("checklist.name tidak sesuai.")
 
@@ -1142,7 +1162,11 @@ def cmd_verify() -> int:
         errors.append(f"Evidence tidak ditemukan: {evidence_path}")
     else:
         try:
-            evidence_data = load_yaml(evidence_path) if evidence_path.suffix in {".yaml", ".yml"} else json.loads(evidence_path.read_text(encoding="utf-8"))
+            evidence_data = (
+                load_yaml(evidence_path)
+                if evidence_path.suffix in {".yaml", ".yml"}
+                else json.loads(evidence_path.read_text(encoding="utf-8"))
+            )
             if evidence_data.get("project_id") != context["project_id"]:
                 errors.append("Evidence project_id tidak sesuai.")
             security = evidence_data.get("security", {})
@@ -1173,9 +1197,11 @@ def cmd_remove() -> int:
     context = runtime_context()
     path = artifact_dir(context["project_path"])
     if not path.exists():
-        print("[INFO] Brute-Force / Rate-Limit Protection belum ada.")
+        print(f"[INFO] Brute-Force / Rate-Limit Protection belum ada. {INIT_HINT}")
         return 0
-    confirm = input("Hapus seluruh data Brute-Force / Rate-Limit Protection untuk project aktif? [y/N]: ").strip().lower()
+    confirm = input(
+        "Hapus seluruh data Brute-Force / Rate-Limit Protection untuk project aktif? [y/N]: "
+    ).strip().lower()
     if confirm != "y":
         print("[INFO] Dibatalkan.")
         return 0
@@ -1186,21 +1212,29 @@ def cmd_remove() -> int:
 
 def print_help() -> None:
     print(
-        "BrebesKab-CSIRT-Tools - Brute-Force / Rate-Limit Protection\n\n"
+        f"BrebesKab-CSIRT-Tools - {CHECKLIST_NAME}\n\n"
         "Checklist:\n"
-        "  7-001 Brute-Force / Rate-Limit Protection\n\n"
+        f"  {CHECKLIST_ID} {CHECKLIST_NAME}\n"
+        f"  Phase: {PHASE} ({PHASE_DIR})\n\n"
         "Usage:\n"
         "  python scripts/authentication/bruteforce.py version\n"
         "  python scripts/authentication/bruteforce.py init\n"
         "  python scripts/authentication/bruteforce.py analyze --account-id TA-002\n"
-        "  python scripts/authentication/bruteforce.py analyze --account-id TA-002 --failed-attempts 5 --delay 1\n"
+        "  python scripts/authentication/bruteforce.py analyze --account-id TA-002 --failed-attempts 5 --timeout 15 --delay 1\n"
         "  python scripts/authentication/bruteforce.py list\n"
         "  python scripts/authentication/bruteforce.py show\n"
         "  python scripts/authentication/bruteforce.py status\n"
         "  python scripts/authentication/bruteforce.py verify\n"
-        "  python scripts/authentication/bruteforce.py remove\n\n"
+        "  python scripts/authentication/bruteforce.py remove\n"
+        "  python scripts/authentication/bruteforce.py --help\n\n"
+        "Options (for analyze):\n"
+        "  --account-id ID         Wajib. ID test account aktif pada accounts.yaml (contoh: TA-002)\n"
+        f"  --failed-attempts N     Jumlah percobaan login gagal (1..{MAX_FAILED_ATTEMPTS}, default: {DEFAULT_FAILED_ATTEMPTS})\n"
+        f"  --timeout SEC           Timeout HTTP request dalam detik (>= 1, default: {DEFAULT_TIMEOUT})\n"
+        f"  --delay SEC             Jeda antar percobaan dalam detik (0..{MAX_DELAY_SECONDS}, default: {DEFAULT_DELAY_SECONDS})\n"
+        "  -h, --help              Tampilkan bantuan ini\n\n"
         "Safety:\n"
-        "  - Maximum 5 failed attempts.\n"
+        f"  - Maximum {MAX_FAILED_ATTEMPTS} failed attempts.\n"
         "  - One active authorized account only.\n"
         "  - One generated invalid password; no wordlist/cracking/spraying.\n"
         "  - Redirects disabled.\n"
@@ -1212,6 +1246,7 @@ def print_help() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-h", "--help", action="store_true", dest="show_help")
     parser.add_argument(
         "command",
         nargs="?",
@@ -1225,7 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "help":
+        if args.show_help or args.command == "help":
             print_help()
             return 0
         if args.command == "version":
