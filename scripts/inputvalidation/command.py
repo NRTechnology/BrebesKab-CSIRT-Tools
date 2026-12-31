@@ -2,21 +2,24 @@
 """
 BrebesKab-CSIRT-Tools - Command Injection Assessment
 
-Checklist: 7-003 Command Injection
+Checklist: 09-003 Command Injection
 Schema: 1.0
 
 Purpose:
     Crawl same-origin pages from the authorized target, identify GET query
     parameters and GET-form inputs, and perform bounded, non-destructive
-    Command Injection probes using an explicitly authorized authenticated
-    session.
+    Command Injection probes (pre-login or using an explicitly authorized
+    authenticated session).
 
 Security / assessment model:
-    - Black Box assessment.
+    - Scope-driven assessment (Black Box / Grey Box / White Box).
     - Target and ports are taken from the active project/scope artifacts.
     - Only same-origin HTTP(S) URLs are crawled.
-    - Authentication is provided by an existing SUCCESS session.
-    - This script never logs in.
+    - Authentication is provided by an existing SUCCESS session from
+      06-authentication/session/session.yaml unless --pre-login / --no-session
+      is used; this script never logs in.
+    - logout.yaml is cross-checked when it contains an explicit matching
+      session identifier. logout.py is never modified.
     - Session plaintext exists only in memory.
     - Session credentials are never written to evidence or stdout.
     - GET-only probe engine.
@@ -39,16 +42,17 @@ Typical workflow:
 
     python scripts/inputvalidation/command.py version
     python scripts/inputvalidation/command.py init
-    python scripts/inputvalidation/command.py crawl
-    python scripts/inputvalidation/command.py analyze
+    python scripts/inputvalidation/command.py crawl --pre-login
+    python scripts/inputvalidation/command.py analyze --pre-login
+    python scripts/inputvalidation/command.py list
     python scripts/inputvalidation/command.py show
     python scripts/inputvalidation/command.py status
     python scripts/inputvalidation/command.py verify
 
 The script writes only its own artifacts:
 
-    07-input-validation/command/command.yaml
-    07-input-validation/command/evidence/command-probes.json
+    09-input-validation/command/command.yaml
+    09-input-validation/command/evidence/command-probes.json
 """
 
 from __future__ import annotations
@@ -88,18 +92,20 @@ except ImportError:
 # Metadata
 # ---------------------------------------------------------------------------
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.0.1"
 SCHEMA_VERSION = "1.0"
 
-CHECKLIST_ID = "7-003"
+CHECKLIST_ID = "09-003"
 CHECKLIST_NAME = "Command Injection"
 
-PHASE_NAME = "07 Input Validation"
-PHASE_DIR = "07-input-validation"
+PHASE_NAME = "09 Input Validation"
+PHASE_DIR = "09-input-validation"
 CHECKLIST_DIR = "command"
 
 ARTIFACT_FILE = "command.yaml"
 EVIDENCE_FILE = "command-probes.json"
+
+ALLOWED_ASSESSMENT_TYPES = {"black box", "grey box", "white box"}
 
 DEFAULT_TIMEOUT = 15
 DEFAULT_MAX_LINKS = 0
@@ -200,6 +206,10 @@ except ImportError as exc:
 
 class CommandInjectionError(RuntimeError):
     """Controlled error for command injection assessment."""
+
+
+class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +314,27 @@ def load_yaml(path: Path) -> Any:
 
     with path.open("r", encoding="utf-8") as handle:
         return yaml.safe_load(handle)
+
+
+def load_json_optional(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+
+    raw = path.read_bytes()
+
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise CommandInjectionError(
+            f"File menggunakan UTF-8 BOM: {path}"
+        )
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise CommandInjectionError(
+            f"File bukan UTF-8 valid: {path}"
+        ) from exc
+
+    return data if isinstance(data, dict) else None
 
 
 def save_yaml(path: Path, data: dict[str, Any]) -> None:
@@ -445,16 +476,12 @@ def normalized_path(url: str) -> str:
 
 def active_context() -> Any:
     context = load_active_context()
+    assessment_type = str(getattr(context, "assessment_type", "") or "").strip()
 
-    if (
-        str(context.assessment_type or "")
-        .strip()
-        .lower()
-        != "black box"
-    ):
+    if assessment_type.lower() not in ALLOWED_ASSESSMENT_TYPES:
         raise CommandInjectionError(
-            "Assessment type active project bukan Black Box. "
-            f"Nilai saat ini: {context.assessment_type!r}"
+            "Assessment type active project tidak didukung untuk modul ini. "
+            f"Nilai saat ini: {assessment_type!r}"
         )
 
     return context
@@ -462,11 +489,11 @@ def active_context() -> Any:
 
 def load_scope_target() -> dict[str, Any]:
     """
-    Read authoritative IN-001 scope item.
+    Read authoritative IN-001 scope item and honor its declared ports.
     Never infer target from DNS.
     """
 
-    context = active_context()
+    active_context()
 
     scope_file = (
         project_path()
@@ -537,16 +564,12 @@ def load_scope_target() -> dict[str, Any]:
             continue
 
         numeric_ports = sorted(
-            int(port)
-            for port in ports
-            if str(port).isdigit()
-        )
-
-        if numeric_ports != [80, 443]:
-            raise CommandInjectionError(
-                "IN-001 authorized ports tidak sesuai: "
-                f"{ports!r}"
-            )
+            {
+                int(port)
+                for port in ports
+                if str(port).isdigit()
+            }
+        ) or [80, 443]
 
         target = (
             value
@@ -561,7 +584,7 @@ def load_scope_target() -> dict[str, Any]:
                 or value
             ),
             "url": target.rstrip("/"),
-            "ports": [80, 443],
+            "ports": numeric_ports,
         }
 
     raise CommandInjectionError(
@@ -689,14 +712,14 @@ def load_usable_session() -> dict[str, Any]:
 
     session_file = (
         project_path()
-        / "05-authentication"
+        / "06-authentication"
         / "session"
         / "session.yaml"
     )
 
     logout_file = (
         project_path()
-        / "05-authentication"
+        / "06-authentication"
         / "logout"
         / "logout.yaml"
     )
@@ -803,7 +826,7 @@ def load_usable_session() -> dict[str, Any]:
             "Tidak ada authenticated SUCCESS "
             "session yang usable. "
             "Acquire a new session dengan "
-            "session.py."
+            "session.py atau gunakan --pre-login."
         )
 
     usable.sort(
@@ -871,9 +894,15 @@ def load_usable_session() -> dict[str, Any]:
     }
 
 
+def resolve_session(pre_login: bool) -> Optional[dict[str, Any]]:
+    if pre_login:
+        return None
+    return load_usable_session()
+
+
 def build_session(
     base_url: str,
-    session_info: dict[str, Any],
+    session_info: Optional[dict[str, Any]],
 ) -> requests.Session:
     session = requests.Session()
 
@@ -898,21 +927,22 @@ def build_session(
         }
     )
 
-    hostname = (
-        session_info.get("domain")
-        or urlsplit(base_url).hostname
-        or ""
-    )
-
-    session.cookies.set(
-        session_info["cookie_name"],
-        session_info["cookie_value"],
-        domain=hostname,
-        path=session_info.get(
-            "path"
+    if session_info:
+        hostname = (
+            session_info.get("domain")
+            or urlsplit(base_url).hostname
+            or ""
         )
-        or "/",
-    )
+
+        session.cookies.set(
+            session_info["cookie_name"],
+            session_info["cookie_value"],
+            domain=hostname,
+            path=session_info.get(
+                "path"
+            )
+            or "/",
+        )
 
     return session
 
@@ -2259,7 +2289,8 @@ def initial_artifact() -> dict[str, Any]:
                 "Controlled Command Injection "
                 "assessment against discovered "
                 "same-origin GET parameters and "
-                "GET-form inputs."
+                "GET-form inputs (pre-login or "
+                "authenticated session)."
             ),
             "status": "initialized",
         },
@@ -2299,15 +2330,17 @@ def initial_artifact() -> dict[str, Any]:
                 "Command Injection probes."
             ),
 
-            "authenticated_session_required": True,
+            "authenticated_session_required": False,
+
+            "pre_login_supported": True,
 
             "session_source": (
-                "05-authentication/"
+                "06-authentication/"
                 "session/session.yaml"
             ),
 
             "logout_cross_check": (
-                "05-authentication/"
+                "06-authentication/"
                 "logout/logout.yaml"
             ),
 
@@ -2367,11 +2400,11 @@ def initial_artifact() -> dict[str, Any]:
                 "scope.yaml"
             ),
             "session_source": (
-                "05-authentication/"
+                "06-authentication/"
                 "session/session.yaml"
             ),
             "logout_source": (
-                "05-authentication/"
+                "06-authentication/"
                 "logout/logout.yaml"
             ),
             "encryption_key_source": (
@@ -2388,9 +2421,8 @@ def initial_artifact() -> dict[str, Any]:
                 "PyYAML",
                 "scripts.context",
                 "scripts.secrets",
-                "session.yaml",
             ],
-            "optional": [],
+            "optional": ["session.yaml"],
             "not_required": [
                 "Nmap",
                 "ffuf",
@@ -2405,6 +2437,8 @@ def initial_artifact() -> dict[str, Any]:
 
         "probe": {
             "engine": "requests.Session",
+
+            "auth_mode": "session",
 
             "crawl": {
                 "max_links": DEFAULT_MAX_LINKS,
@@ -2512,6 +2546,10 @@ def initial_artifact() -> dict[str, Any]:
             (
                 "Timing anomaly is supporting "
                 "evidence only."
+            ),
+            (
+                "Pre-login probes run without session cookies; "
+                "authenticated runs use authorized session S-xxx."
             ),
             (
                 "This script never modifies "
@@ -2775,15 +2813,16 @@ def cmd_crawl(
 
     target = load_scope_target()
 
-    session_info = load_usable_session()
+    session_info = resolve_session(bool(args.pre_login))
+    data.setdefault("probe", {})["auth_mode"] = "pre-login" if args.pre_login else "session"
 
     data["source_status"][
         "session"
-    ] = "completed"
+    ] = "pre-login" if args.pre_login else "completed"
 
     data["source_status"][
         "logout_cross_check"
-    ] = "completed"
+    ] = "skipped-pre-login" if args.pre_login else "completed"
 
     session = build_session(
         target["url"],
@@ -2876,9 +2915,35 @@ def cmd_crawl(
         data,
     )
 
+    save_json(
+        evidence_path(),
+        {
+            "schema_version": SCHEMA_VERSION,
+            "tool": {
+                "name": "BrebesKab-CSIRT-Tools",
+                "script": "command.py",
+                "version": SCRIPT_VERSION,
+            },
+            "checklist": {
+                "id": CHECKLIST_ID,
+                "name": CHECKLIST_NAME,
+            },
+            "project_id": data.get("project_id"),
+            "auth_mode": data["probe"]["auth_mode"],
+            "session_id": session_info["session_id"] if session_info else "PRE-LOGIN",
+            "target": data.get("target"),
+            "crawl": data["crawl"],
+            "generated_at": now_iso(),
+        },
+    )
+
     print(
         "[PASS] Command Injection "
         "crawl selesai."
+    )
+
+    print(
+        f"[PASS] Auth mode : {data['probe']['auth_mode']}"
     )
 
     print(
@@ -2913,15 +2978,16 @@ def cmd_analyze(
 
     target = load_scope_target()
 
-    session_info = load_usable_session()
+    session_info = resolve_session(bool(args.pre_login))
+    data.setdefault("probe", {})["auth_mode"] = "pre-login" if args.pre_login else "session"
 
     data["source_status"][
         "session"
-    ] = "completed"
+    ] = "pre-login" if args.pre_login else "completed"
 
     data["source_status"][
         "logout_cross_check"
-    ] = "completed"
+    ] = "skipped-pre-login" if args.pre_login else "completed"
 
     session = build_session(
         target["url"],
@@ -3133,6 +3199,10 @@ def cmd_analyze(
             "project_id"
         ),
 
+        "auth_mode": data["probe"]["auth_mode"],
+
+        "session_id": session_info["session_id"] if session_info else "PRE-LOGIN",
+
         "target": data.get(
             "target"
         ),
@@ -3169,6 +3239,10 @@ def cmd_analyze(
     )
 
     print(
+        f"[INFO] Auth mode : {data['probe']['auth_mode']}"
+    )
+
+    print(
         f"[INFO] Candidates: "
         f"{len(assessed_candidates)}"
     )
@@ -3198,6 +3272,69 @@ def cmd_analyze(
         f"{evidence_path()}"
     )
 
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_artifact()
+    project_match(data)
+    ev = load_json_optional(evidence_path()) or {}
+    crawl = ev.get("crawl") if isinstance(ev.get("crawl"), dict) else (data.get("crawl") or {})
+    urls = crawl.get("urls") if isinstance(crawl.get("urls"), list) else []
+    candidates = data.get("candidates") if isinstance(data.get("candidates"), list) else []
+    probes = (data.get("results") or {}).get("probes") if isinstance((data.get("results") or {}).get("probes"), list) else []
+
+    payload: dict[str, Any] = {
+        "project_id": data.get("project_id"),
+        "checklist_id": CHECKLIST_ID,
+        "auth_mode": (data.get("probe") or {}).get("auth_mode", "session"),
+    }
+    if args.kind in {"all", "urls"}:
+        payload["urls"] = urls
+    if args.kind in {"all", "candidates"}:
+        payload["candidates"] = candidates
+    if args.kind in {"all", "probes"}:
+        payload["probes"] = probes
+
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.format == "yaml":
+        print(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))
+        return 0
+
+    print("=" * 72)
+    print(f" Command Injection List ({args.kind}) - {data.get('project_id')}")
+    print("=" * 72)
+    if args.kind in {"all", "urls"}:
+        print(f"URLs ({len(urls)}):")
+        if not urls:
+            print("  (none)")
+        for i, url in enumerate(urls, start=1):
+            print(f"  {i}. {url}")
+    if args.kind in {"all", "candidates"}:
+        print(f"Candidates ({len(candidates)}):")
+        if not candidates:
+            print("  (none)")
+        for i, item in enumerate(candidates, start=1):
+            if not isinstance(item, dict):
+                continue
+            res = (item.get("assessment") or {}).get("result")
+            tag = f" [{res}]" if res else ""
+            print(f"  {i}. {item.get('method', 'GET')} {item.get('url', '')} param={item.get('parameter', '')}{tag}")
+    if args.kind in {"all", "probes"}:
+        print(f"Probes ({len(probes)}):")
+        if not probes:
+            print("  (none)")
+        for i, item in enumerate(probes, start=1):
+            if not isinstance(item, dict):
+                continue
+            cand = item.get("candidate") or {}
+            pl = item.get("payload") or {}
+            resp = item.get("response") or {}
+            err = item.get("error")
+            info = f"err={err}" if err else f"status={resp.get('status')} len={resp.get('content_length')}"
+            print(f"  {i}. {cand.get('parameter', '')} @ {cand.get('url', '')} payload={pl.get('name', '')} ({info})")
     return 0
 
 
@@ -3241,10 +3378,19 @@ def cmd_status(
         "results"
     ) or {}
 
+    probe_cfg = data.get(
+        "probe"
+    ) or {}
+
     print(
         f"Checklist : "
         f"{checklist.get('id')} "
         f"{checklist.get('name')}"
+    )
+
+    print(
+        f"Auth mode : "
+        f"{probe_cfg.get('auth_mode', 'session')}"
     )
 
     print(
@@ -3346,7 +3492,7 @@ def cmd_verify(
         != CHECKLIST_ID
     ):
         errors.append(
-            "checklist.id bukan 7-003"
+            f"checklist.id bukan {CHECKLIST_ID}"
         )
 
     results = data.get(
@@ -3605,70 +3751,125 @@ def add_common(
 ) -> None:
 
     parser.add_argument(
+        "--pre-login",
+        "--no-session",
+        action="store_true",
+        help="Uji halaman sebelum login tanpa memuat session.yaml.",
+    )
+
+    parser.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_TIMEOUT,
+        metavar="SEC",
+        help="Timeout HTTP request.",
     )
 
     parser.add_argument(
         "--max-links",
         type=int,
         default=DEFAULT_MAX_LINKS,
+        metavar="N",
+        help="Batas link crawl (0 = semua).",
     )
 
     parser.add_argument(
         "--max-depth",
         type=int,
         default=DEFAULT_MAX_DEPTH,
+        metavar="N",
+        help="Kedalaman maksimum crawl.",
     )
 
     parser.add_argument(
         "--max-candidates",
         type=int,
         default=DEFAULT_MAX_CANDIDATES,
+        metavar="N",
+        help="Batas kandidat uji.",
     )
 
     parser.add_argument(
         "--max-params-per-url",
         type=int,
         default=DEFAULT_MAX_PARAMS_PER_URL,
+        metavar="N",
+        help="Batas parameter per URL/form.",
     )
 
     parser.add_argument(
         "--delay-ms",
         type=int,
         default=DEFAULT_DELAY_MS,
+        metavar="MS",
+        help="Jeda antar request.",
     )
 
     parser.add_argument(
         "--max-probes-per-param",
         type=int,
         default=DEFAULT_MAX_PROBES_PER_PARAM,
+        metavar="N",
+        help="Jumlah payload per parameter.",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
 
+    examples = """Examples:
+  python scripts/inputvalidation/command.py init
+  python scripts/inputvalidation/command.py crawl --pre-login --max-depth 2
+  python scripts/inputvalidation/command.py analyze --pre-login
+  python scripts/inputvalidation/command.py list --kind urls --format table
+  python scripts/inputvalidation/command.py verify
+"""
+
     parser = argparse.ArgumentParser(
+        prog="command.py",
         description=(
             "BrebesKab-CSIRT-Tools "
             "Command Injection assessment "
-            "(checklist 7-003)."
-        )
+            "(checklist 09-003)."
+        ),
+        epilog=examples,
+        formatter_class=HelpFormatter,
     )
 
     sub = parser.add_subparsers(
-        dest="command"
+        dest="command",
+        metavar="{version,init,list,show,status,verify,crawl,analyze}",
     )
 
     sub.add_parser(
         "version",
         help="Tampilkan versi tool.",
+        formatter_class=HelpFormatter,
     )
 
     sub.add_parser(
         "init",
         help="Buat artifact command.yaml.",
+        formatter_class=HelpFormatter,
+    )
+
+    lst = sub.add_parser(
+        "list",
+        help="Tampilkan daftar URL/kandidat/probe.",
+        formatter_class=HelpFormatter,
+    )
+    lst.add_argument(
+        "--kind",
+        choices=["all", "urls", "candidates", "probes"],
+        default="all",
+        metavar="KIND",
+        help="Jenis data.",
+    )
+    lst.add_argument(
+        "--format",
+        choices=["table", "json", "yaml"],
+        default="table",
+        metavar="FMT",
+        help="Format output.",
     )
 
     for command, help_text in [
@@ -3691,6 +3892,7 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser = sub.add_parser(
             command,
             help=help_text,
+            formatter_class=HelpFormatter,
         )
 
         add_common(
@@ -3700,16 +3902,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "show",
         help="Tampilkan command.yaml.",
+        formatter_class=HelpFormatter,
     )
 
     sub.add_parser(
         "status",
         help="Tampilkan status checklist.",
+        formatter_class=HelpFormatter,
     )
 
     sub.add_parser(
         "verify",
         help="Validasi artifact dan evidence.",
+        formatter_class=HelpFormatter,
     )
 
     return parser
@@ -3736,6 +3941,9 @@ def main() -> int:
 
         if args.command == "init":
             return cmd_init(args)
+
+        if args.command == "list":
+            return cmd_list(args)
 
         if args.command == "crawl":
             return cmd_crawl(args)

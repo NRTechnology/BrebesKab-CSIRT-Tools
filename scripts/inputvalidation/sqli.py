@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - SQL Injection Assessment
 
-Checklist: 7-001 SQL Injection
+Checklist: 09-001 SQL Injection
 Schema: 1.0
 
 Purpose:
@@ -11,23 +11,23 @@ Purpose:
     SQL injection probes using an explicitly authorized authenticated session.
 
 Security / assessment model:
-    - Black Box assessment.
-    - Target and ports are taken from the active project/scope artifacts.
-    - Only same-origin HTTP(S) URLs are crawled.
-    - Authentication is provided by an existing SUCCESS session from
-      05-authentication/session/session.yaml; this script never logs in.
-    - logout.yaml is cross-checked when it contains an explicit matching
+- Scope-driven assessment (supports Black Box and Grey Box active projects).
+- Target and ports are taken from the active project/scope artifacts.
+- Only same-origin HTTP(S) URLs are crawled.
+- Authentication is provided by an existing SUCCESS session from
+      06-authentication/session/session.yaml; this script never logs in.
+- logout.yaml is cross-checked when it contains an explicit matching
       session identifier. logout.py is never modified.
-    - Session plaintext exists only in memory and is never written to YAML,
+- Session plaintext exists only in memory and is never written to YAML,
       JSON evidence, stdout, or logs.
-    - Only GET requests are used by the default SQLi probe engine. No INSERT,
+- Only GET requests are used by the default SQLi probe engine. No INSERT,
       UPDATE, DELETE, DROP, ALTER, stacked-query, UNION data extraction, or
       database dumping payloads are used.
-    - No unrestricted sqlmap, brute force, credential testing, or WAF/CAPTCHA
+- No unrestricted sqlmap, brute force, credential testing, or WAF/CAPTCHA
       bypass is performed.
-    - A response difference, SQL error marker, or reflected payload is only a
+- A response difference, SQL error marker, or reflected payload is only a
       candidate signal. It is not automatically a vulnerability finding.
-    - Finding is true only when the controlled differential evidence is strong
+- Finding is true only when the controlled differential evidence is strong
       enough to support confirmation; otherwise the result is pass,
       not_confirmed, or requires_review.
 
@@ -36,6 +36,7 @@ Typical workflow:
     python scripts/inputvalidation/sqli.py init
     python scripts/inputvalidation/sqli.py crawl
     python scripts/inputvalidation/sqli.py analyze
+    python scripts/inputvalidation/sqli.py list
     python scripts/inputvalidation/sqli.py show
     python scripts/inputvalidation/sqli.py verify
     python scripts/inputvalidation/sqli.py status
@@ -44,8 +45,8 @@ Typical workflow:
     python scripts/inputvalidation/sqli.py analyze
 
 The script writes only its own artifacts:
-    07-input-validation/sqli/sqli.yaml
-    07-input-validation/sqli/evidence/sqli-probes.json
+    09-input-validation/sqli/sqli.yaml
+    09-input-validation/sqli/evidence/sqli-probes.json
 """
 
 from __future__ import annotations
@@ -75,15 +76,17 @@ except ImportError:
     raise SystemExit(1)
 
 
-SCRIPT_VERSION = "1.0.2"
+SCRIPT_VERSION = "1.0.4"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-001"
+CHECKLIST_ID = "09-001"
 CHECKLIST_NAME = "SQL Injection"
-PHASE_NAME = "07 Input Validation"
-PHASE_DIR = "07-input-validation"
+PHASE_NAME = "09 Input Validation"
+PHASE_DIR = "09-input-validation"
 CHECKLIST_DIR = "sqli"
 ARTIFACT_FILE = "sqli.yaml"
 EVIDENCE_FILE = "sqli-probes.json"
+
+ALLOWED_ASSESSMENT_TYPES = {"black box", "grey box"}
 
 DEFAULT_TIMEOUT = 15
 DEFAULT_MAX_LINKS = 0  # 0 = all same-origin links discovered within crawl scope.
@@ -146,6 +149,10 @@ except ImportError as exc:
 
 
 class SQLiError(RuntimeError):
+    pass
+
+
+class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
     pass
 
 
@@ -220,6 +227,16 @@ def load_yaml(path: Path) -> Any:
         return yaml.safe_load(handle)
 
 
+def load_json_optional(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise SQLiError(f"File menggunakan UTF-8 BOM: {path}")
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
 def save_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
@@ -241,17 +258,18 @@ def save_json(path: Path, data: Any) -> None:
 
 def active_context() -> Any:
     context = load_active_context()
-    if str(context.assessment_type or "").strip().lower() != "black box":
+    assessment_type = str(getattr(context, "assessment_type", "") or "").strip()
+    if assessment_type.lower() not in ALLOWED_ASSESSMENT_TYPES:
         raise SQLiError(
-            "Assessment type active project bukan Black Box. "
-            f"Nilai saat ini: {context.assessment_type!r}"
+            "Assessment type active project tidak didukung untuk modul ini. "
+            f"Nilai saat ini: {assessment_type!r}"
         )
     return context
 
 
 def load_scope_target() -> dict[str, Any]:
     """Read the authoritative IN-001 scope item; never infer the target from DNS."""
-    context = active_context()
+    active_context()
     scope_file = project_path() / "01-preparation" / "scope" / "scope.yaml"
     data = load_yaml(scope_file)
     if not isinstance(data, dict):
@@ -268,17 +286,17 @@ def load_scope_target() -> dict[str, Any]:
         scope_type = str(item.get("type") or "").strip().lower()
         ports = item.get("ports") or []
         if scope_id == "IN-001" and value and scope_type in {"domain", "hostname", "url"}:
-            if isinstance(ports, list) and sorted(int(p) for p in ports if str(p).isdigit()) != [80, 443]:
-                raise SQLiError(f"IN-001 authorized ports tidak sesuai: {ports!r}")
-            if scope_type == "url":
-                target = value
-            else:
-                target = f"https://{value}"
+            authorized_ports = [80, 443]
+            if isinstance(ports, list) and ports:
+                parsed_ports = sorted({int(p) for p in ports if str(p).isdigit()})
+                if parsed_ports:
+                    authorized_ports = parsed_ports
+            target = value if scope_type == "url" else f"https://{value}"
             return {
                 "scope_id": scope_id,
                 "hostname": urlsplit(target).hostname or value,
                 "url": target.rstrip("/"),
-                "ports": [80, 443],
+                "ports": authorized_ports,
             }
     raise SQLiError("IN-001 domain/hostname tidak ditemukan pada scope.yaml.")
 
@@ -323,8 +341,8 @@ def initial_artifact() -> dict[str, Any]:
                 "against URL query parameters."
             ),
             "authenticated_session_required": True,
-            "session_source": "05-authentication/session/session.yaml",
-            "logout_cross_check": "05-authentication/logout/logout.yaml",
+            "session_source": "06-authentication/session/session.yaml",
+            "logout_cross_check": "06-authentication/logout/logout.yaml",
             "session_secret_encryption": "project Fernet key via scripts/secrets.py",
             "plaintext_session_persisted": False,
             "same_origin_only": True,
@@ -347,8 +365,8 @@ def initial_artifact() -> dict[str, Any]:
         "baseline": {
             "active_project": ".runtime/active-project.yaml",
             "scope_source": "01-preparation/scope/scope.yaml",
-            "session_source": "05-authentication/session/session.yaml",
-            "logout_source": "05-authentication/logout/logout.yaml",
+            "session_source": "06-authentication/session/session.yaml",
+            "logout_source": "06-authentication/logout/logout.yaml",
             "encryption_key_source": ".runtime/secrets/<PROJECT-ID>/encryption.key",
         },
         "toolchain": {
@@ -609,12 +627,6 @@ def logout_marks_session_invalidated(data: Any, session_id: str) -> bool:
                     "logout_completed",
                 } and item is True:
                     return True
-                if key_l in {
-                    "old_session_replay_confirmed",
-                    "replay_confirmed",
-                } and item is False:
-                    # False replay alone does not mean invalidated; keep walking.
-                    pass
                 if walk(item):
                     return True
         elif isinstance(value, list):
@@ -626,8 +638,8 @@ def logout_marks_session_invalidated(data: Any, session_id: str) -> bool:
 
 def load_usable_session() -> dict[str, Any]:
     context = active_context()
-    session_file = project_path() / "05-authentication" / "session" / "session.yaml"
-    logout_file = project_path() / "05-authentication" / "logout" / "logout.yaml"
+    session_file = project_path() / "06-authentication" / "session" / "session.yaml"
+    logout_file = project_path() / "06-authentication" / "logout" / "logout.yaml"
 
     data = load_yaml(session_file)
     if not isinstance(data, dict):
@@ -678,7 +690,6 @@ def load_usable_session() -> dict[str, Any]:
             "Acquire a new session dengan session.py add --account-id TA-002."
         )
 
-    # Prefer the newest S-xxx record without revealing its value.
     usable.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
     record = usable[0]
     authentication = record["authentication"]
@@ -809,7 +820,7 @@ def discover_links(
             except Exception:
                 pass
 
-        page_record = {
+        pages.append({
             "url": current,
             "depth": depth,
             "status": response.status_code,
@@ -817,8 +828,7 @@ def discover_links(
             "body_sha256": body_fingerprint(body),
             "challenge_markers": challenge,
             "title_or_html": True,
-        }
-        pages.append(page_record)
+        })
 
         for href in parser.links:
             absolute = canonical_url(urljoin(current, href))
@@ -868,7 +878,7 @@ def candidate_parameters(urls: list[str], forms: list[dict[str, Any]], max_param
                 "parameter": name,
                 "original_value": value,
                 "value_profile": (
-                    "numeric" if re.fullmatch(r"-?\\d+(?:\\.\\d+)?", value or "")
+                    "numeric" if re.fullmatch(r"-?\d+(?:\.\d+)?", value or "")
                     else "uuid" if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}", value or "")
                     else "text_or_unknown"
                 ),
@@ -1013,7 +1023,6 @@ def assess_candidate(candidate: dict[str, Any], baseline: dict[str, Any], probes
     baseline_errors = set(baseline.get("sql_errors") or [])
     challenge = bool(baseline.get("challenge_markers"))
     errors_after: set[str] = set()
-    differential = False
     reflected_only = False
 
     for probe in probes:
@@ -1023,8 +1032,6 @@ def assess_candidate(candidate: dict[str, Any], baseline: dict[str, Any], probes
         errors_after.update(str(x) for x in signals.get("sql_error_markers") or [])
         if signals.get("payload_reflected"):
             reflected_only = True
-        if signals.get("status_changed") and not signals.get("challenge_markers"):
-            differential = True
 
     new_sql_errors = sorted(errors_after - baseline_errors)
     true_probe = next((p for p in probes if (p.get("payload", {}).get("name") == "boolean-true")), None)
@@ -1121,7 +1128,7 @@ def cmd_version(_: argparse.Namespace) -> int:
     print("Session  : existing SUCCESS session from session.yaml; no login")
     print("Payloads : quote + boolean true/false; no data extraction/write")
     print("Detail   : response fingerprint, timing, SQL-error context, differential detail")
-    print("Scope    : active project, same-origin, authorized ports 80/443")
+    print("Scope    : active project (Black Box / Grey Box), same-origin, scope-driven ports")
     print("CVE      : secondary correlation only; version match != vulnerability")
     return 0
 
@@ -1451,6 +1458,78 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_artifact()
+    project_match(data)
+    evidence = load_json_optional(evidence_path()) or {}
+
+    results = data.get("results") or {}
+    candidates = results.get("candidates") if isinstance(results.get("candidates"), list) else []
+    probes = results.get("probes") if isinstance(results.get("probes"), list) else []
+    crawl = evidence.get("crawl") if isinstance(evidence.get("crawl"), dict) else {}
+    urls = crawl.get("urls") if isinstance(crawl.get("urls"), list) else []
+
+    payload: dict[str, Any] = {
+        "project_id": data.get("project_id"),
+        "checklist_id": CHECKLIST_ID,
+    }
+    if args.kind in {"all", "urls"}:
+        payload["urls"] = urls
+    if args.kind in {"all", "candidates"}:
+        payload["candidates"] = candidates
+    if args.kind in {"all", "probes"}:
+        payload["probes"] = probes
+
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.format == "yaml":
+        print(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))
+        return 0
+
+    print("=" * 72)
+    print(f" SQL Injection List ({args.kind}) - {data.get('project_id')}")
+    print("=" * 72)
+    if args.kind in {"all", "urls"}:
+        print(f"URLs ({len(urls)}):")
+        if not urls:
+            print("  (none)")
+        for idx, url in enumerate(urls, start=1):
+            print(f"  {idx}. {url}")
+    if args.kind in {"all", "candidates"}:
+        print(f"Candidates ({len(candidates)}):")
+        if not candidates:
+            print("  (none)")
+        for idx, item in enumerate(candidates, start=1):
+            if not isinstance(item, dict):
+                continue
+            status = ""
+            assessment = item.get("assessment")
+            if isinstance(assessment, dict) and assessment.get("result"):
+                status = f" [{assessment.get('result')}]"
+            print(
+                f"  {idx}. {item.get('method', 'GET')} {item.get('url', '')} "
+                f"param={item.get('parameter', '')} src={item.get('source', '')}{status}"
+            )
+    if args.kind in {"all", "probes"}:
+        print(f"Probes ({len(probes)}):")
+        if not probes:
+            print("  (none)")
+        for idx, item in enumerate(probes, start=1):
+            if not isinstance(item, dict):
+                continue
+            cand = item.get("candidate") or {}
+            pl = item.get("payload") or {}
+            resp = item.get("response") or {}
+            err = item.get("error")
+            detail = f"err={err}" if err else f"status={resp.get('status')} len={resp.get('content_length')}"
+            print(
+                f"  {idx}. {cand.get('parameter', '')} @ {cand.get('url', '')} "
+                f"payload={pl.get('name', '')} ({detail})"
+            )
+    return 0
+
+
 def cmd_show(_: argparse.Namespace) -> int:
     data = load_artifact()
     project_match(data)
@@ -1495,10 +1574,11 @@ def cmd_verify(_: argparse.Namespace) -> int:
     if checklist.get("id") != CHECKLIST_ID:
         errors.append("checklist.id tidak canonical")
     target = data.get("target") or {}
-    if target.get("assessment_type") != "Black Box":
-        errors.append("target.assessment_type harus Black Box")
-    if target.get("authorized_ports") != [80, 443]:
-        errors.append("authorized_ports harus [80, 443]")
+    if str(target.get("assessment_type") or "").strip().lower() not in ALLOWED_ASSESSMENT_TYPES:
+        errors.append("target.assessment_type harus Black Box atau Grey Box")
+    authorized_ports = target.get("authorized_ports")
+    if not isinstance(authorized_ports, list) or not authorized_ports:
+        errors.append("authorized_ports tidak valid")
     evidence = data.get("evidence") or {}
     expected_evidence = f"{PHASE_DIR}/{CHECKLIST_DIR}/evidence/{EVIDENCE_FILE}"
     if evidence.get("sqli_probes") != expected_evidence:
@@ -1531,26 +1611,62 @@ def cmd_verify(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    examples = """Examples:
+  python scripts/inputvalidation/sqli.py init
+  python scripts/inputvalidation/sqli.py crawl --max-depth 2
+  python scripts/inputvalidation/sqli.py analyze --max-candidates 50 --delay-ms 200
+  python scripts/inputvalidation/sqli.py list --kind all --format table
+  python scripts/inputvalidation/sqli.py verify
+"""
     parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools - bounded SQL Injection assessment"
+        prog="sqli.py",
+        description="BrebesKab-CSIRT-Tools - bounded SQL Injection assessment (09-001).",
+        epilog=examples,
+        formatter_class=HelpFormatter,
     )
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="{version,init,list,show,status,verify,crawl,analyze}",
+    )
 
-    sub.add_parser("version", help="Tampilkan versi dan metodologi.")
-    sub.add_parser("init", help="Inisialisasi canonical sqli.yaml.")
-    sub.add_parser("show", help="Tampilkan artifact lengkap.")
-    sub.add_parser("status", help="Tampilkan status ringkas.")
-    sub.add_parser("verify", help="Validasi canonical artifact dan encryption key.")
+    sub.add_parser("version", help="Tampilkan versi, checklist, dan metodologi.", formatter_class=HelpFormatter)
+    sub.add_parser("init", help="Inisialisasi artefak kanonik sqli.yaml.", formatter_class=HelpFormatter)
+
+    list_cmd = sub.add_parser(
+        "list",
+        help="Tampilkan daftar URL, kandidat parameter, atau probe dari artefak.",
+        formatter_class=HelpFormatter,
+    )
+    list_cmd.add_argument(
+        "--kind",
+        choices=["all", "urls", "candidates", "probes"],
+        default="all",
+        metavar="KIND",
+        help="Jenis item yang ditampilkan.",
+    )
+    list_cmd.add_argument(
+        "--format",
+        choices=["table", "json", "yaml"],
+        default="table",
+        metavar="FMT",
+        help="Format output daftar.",
+    )
+
+    sub.add_parser("show", help="Tampilkan isi lengkap sqli.yaml.", formatter_class=HelpFormatter)
+    sub.add_parser("status", help="Tampilkan ringkasan status assessment.", formatter_class=HelpFormatter)
+    sub.add_parser("verify", help="Validasi skema, encoding, dan encryption key.", formatter_class=HelpFormatter)
 
     crawl = sub.add_parser(
         "crawl",
-        help="Crawl same-origin links dan buat kandidat parameter tanpa mengirim payload SQLi.",
+        help="Crawl same-origin links dan buat kandidat parameter tanpa probe.",
+        formatter_class=HelpFormatter,
     )
     add_common(crawl)
 
     analyze = sub.add_parser(
         "analyze",
-        help="Crawl dan jalankan bounded SQLi probes pada kandidat parameter.",
+        help="Crawl dan jalankan probe SQLi diferensial terbatas.",
+        formatter_class=HelpFormatter,
     )
     add_common(analyze)
 
@@ -1558,41 +1674,54 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        metavar="SEC",
+        help="Timeout HTTP request per panggilan.",
+    )
     parser.add_argument(
         "--max-links",
         type=int,
         default=DEFAULT_MAX_LINKS,
-        help="Maksimum link untuk crawl; 0 = semua same-origin link yang ditemukan.",
+        metavar="N",
+        help="Batas maksimum link crawl (0 = semua same-origin link).",
     )
     parser.add_argument(
         "--max-depth",
         type=int,
         default=DEFAULT_MAX_DEPTH,
-        help=f"Kedalaman crawl maksimum (default {DEFAULT_MAX_DEPTH}).",
+        metavar="N",
+        help="Kedalaman maksimum BFS crawl.",
     )
     parser.add_argument(
         "--max-candidates",
         type=int,
         default=DEFAULT_MAX_CANDIDATES,
-        help="Maksimum parameter yang diprobe; 0 = unlimited.",
+        metavar="N",
+        help="Batas maksimum kandidat parameter yang diprobe (0 = unlimited).",
     )
     parser.add_argument(
         "--max-params-per-url",
         type=int,
         default=DEFAULT_MAX_PARAMS_PER_URL,
+        metavar="N",
+        help="Batas maksimum parameter per URL/form.",
     )
     parser.add_argument(
         "--delay-ms",
         type=int,
         default=DEFAULT_DELAY_MS,
-        help="Delay antar request untuk menjaga assessment bounded.",
+        metavar="MS",
+        help="Jeda antar request untuk menjaga laju tetap bounded.",
     )
     parser.add_argument(
         "--max-probes-per-param",
         type=int,
         default=DEFAULT_MAX_PROBES_PER_PARAM,
-        help=f"Jumlah payload SQLi per parameter; default {DEFAULT_MAX_PROBES_PER_PARAM}.",
+        metavar="N",
+        help="Jumlah payload SQLi per parameter.",
     )
 
 
@@ -1608,6 +1737,8 @@ def main() -> int:
             return cmd_version(args)
         if args.command == "init":
             return cmd_init(args)
+        if args.command == "list":
+            return cmd_list(args)
         if args.command == "crawl":
             return cmd_crawl(args)
         if args.command == "analyze":

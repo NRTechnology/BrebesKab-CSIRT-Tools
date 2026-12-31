@@ -2,20 +2,23 @@
 """
 BrebesKab-CSIRT-Tools - Cross-Site Scripting (XSS) Assessment
 
-Checklist: 7-002 XSS
+Checklist: 09-002 XSS
 Schema: 1.0
 
 Purpose:
     Crawl same-origin pages from the authorized target, identify GET query
     parameters and GET-form inputs, and perform bounded, non-destructive XSS
-    probes using an explicitly authorized authenticated session.
+    probes (pre-login or using an explicitly authorized authenticated session).
 
 Security / assessment model:
-    - Black Box assessment.
+    - Scope-driven assessment (Black Box / Grey Box).
     - Target and ports are taken from the active project/scope artifacts.
     - Only same-origin HTTP(S) URLs are crawled.
-    - Authentication is provided by an existing SUCCESS session; this script
-      never logs in.
+    - Authentication is provided by an existing SUCCESS session from
+      06-authentication/session/session.yaml unless --pre-login / --no-session
+      is used; this script never logs in.
+    - logout.yaml is cross-checked when it contains an explicit matching
+      session identifier. logout.py is never modified.
     - Session plaintext exists only in memory and is never written to YAML,
       JSON evidence, stdout, or logs.
     - The default probe engine uses GET only. It does not submit POST forms,
@@ -34,18 +37,16 @@ Security / assessment model:
 Typical workflow:
     python scripts/inputvalidation/xss.py version
     python scripts/inputvalidation/xss.py init
-    python scripts/inputvalidation/xss.py crawl
-    python scripts/inputvalidation/xss.py analyze
+    python scripts/inputvalidation/xss.py crawl --pre-login
+    python scripts/inputvalidation/xss.py analyze --pre-login
+    python scripts/inputvalidation/xss.py list
     python scripts/inputvalidation/xss.py show
     python scripts/inputvalidation/xss.py verify
     python scripts/inputvalidation/xss.py status
 
-    Or run the complete bounded workflow:
-    python scripts/inputvalidation/xss.py analyze
-
 The script writes only its own artifacts:
-    07-input-validation/xss/xss.yaml
-    07-input-validation/xss/evidence/xss-probes.json
+    09-input-validation/xss/xss.yaml
+    09-input-validation/xss/evidence/xss-probes.json
 """
 
 from __future__ import annotations
@@ -74,15 +75,17 @@ except ImportError:
     print("[ERROR] PyYAML belum terinstall.")
     raise SystemExit(1)
 
-SCRIPT_VERSION = "1.0.2"
+SCRIPT_VERSION = "1.0.3"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-002"
+CHECKLIST_ID = "09-002"
 CHECKLIST_NAME = "Cross-Site Scripting (XSS)"
-PHASE_NAME = "07 Input Validation"
-PHASE_DIR = "07-input-validation"
+PHASE_NAME = "09 Input Validation"
+PHASE_DIR = "09-input-validation"
 CHECKLIST_DIR = "xss"
 ARTIFACT_FILE = "xss.yaml"
 EVIDENCE_FILE = "xss-probes.json"
+
+ALLOWED_ASSESSMENT_TYPES = {"black box", "grey box"}
 
 DEFAULT_TIMEOUT = 15
 DEFAULT_MAX_LINKS = 0
@@ -98,7 +101,7 @@ DEFAULT_BROWSER_TIMEOUT = 12
 # The execution payload only sets a window property in the target browser.
 PAYLOAD_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("html-marker", "BREBESXSS_{token}"),
-    ("html-tag-marker", "<x-brebes-xss data-token=\"BREBESXSS_{token}\">"),
+    ("html-tag-marker", '<x-brebes-xss data-token="BREBESXSS_{token}">'),
     (
         "attribute-break-execution",
         '" autofocus onfocus="window.__BREBES_XSS__=\'BREBESXSS_{token}\'" x="',
@@ -155,6 +158,10 @@ except ImportError as exc:
 
 
 class XSSError(RuntimeError):
+    pass
+
+
+class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
     pass
 
 
@@ -225,6 +232,16 @@ def load_yaml(path: Path) -> Any:
         return yaml.safe_load(handle)
 
 
+def load_json_optional(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise XSSError(f"File menggunakan UTF-8 BOM: {path}")
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
 def save_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
@@ -240,17 +257,18 @@ def save_json(path: Path, data: Any) -> None:
 
 def active_context() -> Any:
     context = load_active_context()
-    if str(context.assessment_type or "").strip().lower() != "black box":
+    assessment_type = str(getattr(context, "assessment_type", "") or "").strip()
+    if assessment_type.lower() not in ALLOWED_ASSESSMENT_TYPES:
         raise XSSError(
-            "Assessment type active project bukan Black Box. "
-            f"Nilai saat ini: {context.assessment_type!r}"
+            "Assessment type active project tidak didukung untuk modul ini. "
+            f"Nilai saat ini: {assessment_type!r}"
         )
     return context
 
 
 def load_scope_target() -> dict[str, Any]:
     """Read authoritative IN-001 scope item; never infer target from DNS."""
-    context = active_context()
+    active_context()
     scope_file = project_path() / "01-preparation" / "scope" / "scope.yaml"
     data = load_yaml(scope_file)
     if not isinstance(data, dict):
@@ -269,15 +287,13 @@ def load_scope_target() -> dict[str, Any]:
         ports = item.get("ports") or []
         if scope_id != "IN-001" or not value or scope_type not in {"domain", "hostname", "url"}:
             continue
-        numeric_ports = sorted(int(p) for p in ports if str(p).isdigit())
-        if numeric_ports != [80, 443]:
-            raise XSSError(f"IN-001 authorized ports tidak sesuai: {ports!r}")
+        numeric_ports = sorted({int(p) for p in ports if str(p).isdigit()}) or [80, 443]
         target = value if scope_type == "url" else f"https://{value}"
         return {
             "scope_id": scope_id,
             "hostname": urlsplit(target).hostname or value,
             "url": target.rstrip("/"),
-            "ports": [80, 443],
+            "ports": numeric_ports,
         }
     raise XSSError("IN-001 domain/hostname tidak ditemukan pada scope.yaml.")
 
@@ -300,7 +316,7 @@ def initial_artifact() -> dict[str, Any]:
             "phase": PHASE_NAME,
             "focus": (
                 "Controlled XSS assessment of discovered same-origin GET query "
-                "parameters and GET-form inputs using an authorized authenticated session."
+                "parameters and GET-form inputs (pre-login or authenticated session)."
             ),
             "status": "initialized",
         },
@@ -319,9 +335,10 @@ def initial_artifact() -> dict[str, Any]:
                 "Same-origin crawl followed by bounded non-destructive XSS probes "
                 "against GET query parameters and GET forms, with optional browser verification."
             ),
-            "authenticated_session_required": True,
-            "session_source": "05-authentication/session/session.yaml",
-            "logout_cross_check": "05-authentication/logout/logout.yaml",
+            "authenticated_session_required": False,
+            "pre_login_supported": True,
+            "session_source": "06-authentication/session/session.yaml",
+            "logout_cross_check": "06-authentication/logout/logout.yaml",
             "session_secret_encryption": "project Fernet key via scripts/secrets.py",
             "plaintext_session_persisted": False,
             "same_origin_only": True,
@@ -355,8 +372,8 @@ def initial_artifact() -> dict[str, Any]:
         "baseline": {
             "active_project": ".runtime/active-project.yaml",
             "scope_source": "01-preparation/scope/scope.yaml",
-            "session_source": "05-authentication/session/session.yaml",
-            "logout_source": "05-authentication/logout/logout.yaml",
+            "session_source": "06-authentication/session/session.yaml",
+            "logout_source": "06-authentication/logout/logout.yaml",
             "encryption_key_source": ".runtime/secrets/<PROJECT-ID>/encryption.key",
         },
         "toolchain": {
@@ -366,13 +383,13 @@ def initial_artifact() -> dict[str, Any]:
                 "PyYAML",
                 "scripts.context",
                 "scripts.secrets",
-                "session.yaml",
             ],
-            "optional": ["Playwright", "Chromium"],
+            "optional": ["session.yaml", "Playwright", "Chromium"],
             "not_required": ["Nmap", "ffuf", "Gobuster", "sqlmap", "ZAP", "Hydra"],
         },
         "probe": {
             "engine": "requests.Session",
+            "auth_mode": "session",
             "crawl": {
                 "max_links": DEFAULT_MAX_LINKS,
                 "max_depth": DEFAULT_MAX_DEPTH,
@@ -439,7 +456,7 @@ def initial_artifact() -> dict[str, Any]:
             "Passive HTML rendering probes (<b> and <a>) are retained separately from execution probes.",
             "If a probe produces an HTTP error response, passive HTML rendering probes are still tested against that error/debug response.",
             "Encoded reflection is retained as evidence and is not silently discarded.",
-            "Only authorized session S-xxx with SUCCESS outcome may be used.",
+            "Pre-login probes run without session cookies; authenticated runs use authorized session S-xxx with SUCCESS outcome.",
             "Browser execution marker only sets a local window property; no data is exfiltrated.",
             "Challenge responses are recorded and stop probing for that candidate.",
             "This script never modifies session.yaml or logout.yaml.",
@@ -594,8 +611,8 @@ def logout_marks_session_invalidated(data: Any, session_id: str) -> bool:
 
 def load_usable_session() -> dict[str, Any]:
     context = active_context()
-    session_file = project_path() / "05-authentication" / "session" / "session.yaml"
-    logout_file = project_path() / "05-authentication" / "logout" / "logout.yaml"
+    session_file = project_path() / "06-authentication" / "session" / "session.yaml"
+    logout_file = project_path() / "06-authentication" / "logout" / "logout.yaml"
     data = load_yaml(session_file)
     if not isinstance(data, dict):
         raise XSSError("session.yaml tidak valid.")
@@ -634,7 +651,7 @@ def load_usable_session() -> dict[str, Any]:
     if not usable:
         raise XSSError(
             "Tidak ada authenticated SUCCESS session yang usable. "
-            "Acquire a new session dengan session.py add --account-id TA-002."
+            "Acquire a new session dengan session.py add --account-id TA-002 atau gunakan --pre-login."
         )
 
     usable.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
@@ -661,7 +678,13 @@ def load_usable_session() -> dict[str, Any]:
     }
 
 
-def build_session(base_url: str, session_info: dict[str, Any]) -> requests.Session:
+def resolve_session(pre_login: bool) -> Optional[dict[str, Any]]:
+    if pre_login:
+        return None
+    return load_usable_session()
+
+
+def build_session(base_url: str, session_info: Optional[dict[str, Any]]) -> requests.Session:
     session = requests.Session()
     session.trust_env = True
     session.headers.update({
@@ -670,12 +693,13 @@ def build_session(base_url: str, session_info: dict[str, Any]) -> requests.Sessi
         "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
     })
-    session.cookies.set(
-        session_info["cookie_name"],
-        session_info["cookie_value"],
-        domain=session_info["domain"] or (urlsplit(base_url).hostname or ""),
-        path=session_info["path"] or "/",
-    )
+    if session_info:
+        session.cookies.set(
+            session_info["cookie_name"],
+            session_info["cookie_value"],
+            domain=session_info["domain"] or (urlsplit(base_url).hostname or ""),
+            path=session_info["path"] or "/",
+        )
     return session
 
 
@@ -907,7 +931,6 @@ def classify_context(body: str, marker: str) -> dict[str, Any]:
         if marker not in excerpt:
             encoded = True
 
-    # Explicit encoded forms are evidence even when parser context is unclear.
     if re.search(r"(?:&lt;|&gt;|&quot;|&#x?27;|&#x?22;)", body, re.I):
         encoded = encoded or bool(contexts)
 
@@ -966,8 +989,26 @@ def passive_html_render_signal(body: str, token: str) -> dict[str, Any]:
     }
 
 
+def _add_session_cookie_if_present(
+    browser_context: Any,
+    session_info: Optional[dict[str, Any]],
+    target_url: str,
+) -> None:
+    if not session_info:
+        return
+    cookie = {
+        "name": session_info["cookie_name"],
+        "value": session_info["cookie_value"],
+        "path": session_info.get("path") or "/",
+    }
+    domain = session_info.get("domain") or urlsplit(target_url).hostname or ""
+    if domain:
+        cookie["domain"] = domain
+    browser_context.add_cookies([cookie])
+
+
 def browser_verify_html_rendering(
-    session_info: dict[str, Any],
+    session_info: Optional[dict[str, Any]],
     target_url: str,
     probe: dict[str, Any],
     timeout_seconds: int,
@@ -997,15 +1038,7 @@ def browser_verify_html_rendering(
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(ignore_https_errors=True)
-            cookie = {
-                "name": session_info["cookie_name"],
-                "value": session_info["cookie_value"],
-                "path": session_info.get("path") or "/",
-            }
-            domain = session_info.get("domain") or urlsplit(target_url).hostname or ""
-            if domain:
-                cookie["domain"] = domain
-            context.add_cookies([cookie])
+            _add_session_cookie_if_present(context, session_info, target_url)
             page = context.new_page()
             page.on("console", lambda msg: console_events.append(str(msg.text)[:500]))
             page.on("pageerror", lambda exc: page_errors.append(str(exc)[:500]))
@@ -1175,7 +1208,7 @@ def probe_candidate(
 
 
 def try_browser_verify(
-    session_info: dict[str, Any],
+    session_info: Optional[dict[str, Any]],
     target_url: str,
     candidate: dict[str, Any],
     probe: dict[str, Any],
@@ -1207,15 +1240,7 @@ def try_browser_verify(
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(ignore_https_errors=True)
-            cookie = {
-                "name": session_info["cookie_name"],
-                "value": session_info["cookie_value"],
-                "path": session_info.get("path") or "/",
-            }
-            domain = session_info.get("domain") or urlsplit(target_url).hostname or ""
-            if domain:
-                cookie["domain"] = domain
-            context.add_cookies([cookie])
+            _add_session_cookie_if_present(context, session_info, target_url)
             page = context.new_page()
 
             page.on("console", lambda msg: console_events.append(str(msg.text)[:500]))
@@ -1414,9 +1439,10 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     data = init_artifact()
     project_match(data)
     target = load_scope_target()
-    session_info = load_usable_session()
-    data["source_status"]["session"] = "completed"
-    data["source_status"]["logout_cross_check"] = "completed"
+    session_info = resolve_session(bool(args.pre_login))
+    data["probe"]["auth_mode"] = "pre-login" if args.pre_login else "session"
+    data["source_status"]["session"] = "pre-login" if args.pre_login else "completed"
+    data["source_status"]["logout_cross_check"] = "skipped-pre-login" if args.pre_login else "completed"
     session = build_session(target["url"], session_info)
 
     urls, pages, forms = discover_links(
@@ -1444,8 +1470,23 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     data["checklist"]["status"] = "crawled"
     data["updated_at"] = now_iso()
     save_yaml(artifact_path(), data)
+    save_json(
+        evidence_path(),
+        {
+            "schema_version": SCHEMA_VERSION,
+            "tool": {"name": "BrebesKab-CSIRT-Tools", "script": "xss.py", "version": SCRIPT_VERSION},
+            "checklist": {"id": CHECKLIST_ID, "name": CHECKLIST_NAME},
+            "project_id": data.get("project_id"),
+            "auth_mode": data["probe"]["auth_mode"],
+            "session_id": session_info["session_id"] if session_info else "PRE-LOGIN",
+            "target": data.get("target"),
+            "crawl": data["crawl"],
+            "generated_at": now_iso(),
+        },
+    )
 
     print("[PASS] XSS crawl selesai.")
+    print(f"[PASS] Auth mode : {data['probe']['auth_mode']}")
     print(f"[PASS] Links     : {len(urls)}")
     print(f"[PASS] Candidates: {len(candidates)}")
     print(f"[PASS] GET forms : {len([c for c in candidates if c.get('source') == 'get-form'])}")
@@ -1457,9 +1498,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     data = init_artifact()
     project_match(data)
     target = load_scope_target()
-    session_info = load_usable_session()
-    data["source_status"]["session"] = "completed"
-    data["source_status"]["logout_cross_check"] = "completed"
+    session_info = resolve_session(bool(args.pre_login))
+    data["probe"]["auth_mode"] = "pre-login" if args.pre_login else "session"
+    data["source_status"]["session"] = "pre-login" if args.pre_login else "completed"
+    data["source_status"]["logout_cross_check"] = "skipped-pre-login" if args.pre_login else "completed"
     session = build_session(target["url"], session_info)
 
     urls, pages, forms = discover_links(
@@ -1489,6 +1531,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print("[STEP] Browser verification")
         print("[INFO] Engine     : Playwright / Chromium")
         print("[INFO] Mode       : Headless")
+        print("[INFO] Auth mode  : " + data["probe"]["auth_mode"])
         print("[INFO] Purpose    : Verify reflected HTML rendering and JavaScript execution")
         print(f"[INFO] Candidates : {len(candidates)}")
         print(
@@ -1610,10 +1653,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         assessed_candidates.append(candidate_record)
         all_probes.extend(probes)
 
-        if any((p.get("signals") or {}).get("challenge_markers") for p in probes):
-            # Challenge response is already preserved; do not hammer it.
-            pass
-
     data["crawl"] = {"pages": pages, "forms": forms, "urls": urls}
     data["candidates"] = assessed_candidates
     data["results"]["links_discovered"] = len(urls)
@@ -1635,6 +1674,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "tool": {"name": "BrebesKab-CSIRT-Tools", "script": "xss.py", "version": SCRIPT_VERSION},
         "checklist": {"id": CHECKLIST_ID, "name": CHECKLIST_NAME},
         "project_id": data.get("project_id"),
+        "auth_mode": data["probe"]["auth_mode"],
+        "session_id": session_info["session_id"] if session_info else "PRE-LOGIN",
         "target": data.get("target"),
         "browser": data["probe"]["browser"],
         "generated_at": now_iso(),
@@ -1645,6 +1686,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     save_yaml(artifact_path(), data)
 
     print(f"[PASS] XSS analysis selesai: {summary['result']}")
+    print(f"[INFO] Auth mode : {data['probe']['auth_mode']}")
     print(f"[INFO] Candidates: {len(assessed_candidates)}")
     print(f"[INFO] Probes    : {len(all_probes)}")
     print(f"[INFO] Finding   : {summary['finding']}")
@@ -1666,6 +1708,69 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_list(args: argparse.Namespace) -> int:
+    data = load_artifact()
+    project_match(data)
+    ev = load_json_optional(evidence_path()) or {}
+    crawl = ev.get("crawl") if isinstance(ev.get("crawl"), dict) else (data.get("crawl") or {})
+    urls = crawl.get("urls") if isinstance(crawl.get("urls"), list) else []
+    candidates = data.get("candidates") if isinstance(data.get("candidates"), list) else []
+    probes = (data.get("results") or {}).get("probes") if isinstance((data.get("results") or {}).get("probes"), list) else []
+
+    payload: dict[str, Any] = {
+        "project_id": data.get("project_id"),
+        "checklist_id": CHECKLIST_ID,
+        "auth_mode": (data.get("probe") or {}).get("auth_mode", "session"),
+    }
+    if args.kind in {"all", "urls"}:
+        payload["urls"] = urls
+    if args.kind in {"all", "candidates"}:
+        payload["candidates"] = candidates
+    if args.kind in {"all", "probes"}:
+        payload["probes"] = probes
+
+    if args.format == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if args.format == "yaml":
+        print(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))
+        return 0
+
+    print("=" * 72)
+    print(f" XSS List ({args.kind}) - {data.get('project_id')}")
+    print("=" * 72)
+    if args.kind in {"all", "urls"}:
+        print(f"URLs ({len(urls)}):")
+        if not urls:
+            print("  (none)")
+        for i, url in enumerate(urls, start=1):
+            print(f"  {i}. {url}")
+    if args.kind in {"all", "candidates"}:
+        print(f"Candidates ({len(candidates)}):")
+        if not candidates:
+            print("  (none)")
+        for i, item in enumerate(candidates, start=1):
+            if not isinstance(item, dict):
+                continue
+            res = (item.get("assessment") or {}).get("result")
+            tag = f" [{res}]" if res else ""
+            print(f"  {i}. {item.get('method', 'GET')} {item.get('url', '')} param={item.get('parameter', '')}{tag}")
+    if args.kind in {"all", "probes"}:
+        print(f"Probes ({len(probes)}):")
+        if not probes:
+            print("  (none)")
+        for i, item in enumerate(probes, start=1):
+            if not isinstance(item, dict):
+                continue
+            cand = item.get("candidate") or {}
+            pl = item.get("payload") or {}
+            resp = item.get("response") or {}
+            err = item.get("error")
+            info = f"err={err}" if err else f"status={resp.get('status')} len={resp.get('content_length')}"
+            print(f"  {i}. {cand.get('parameter', '')} @ {cand.get('url', '')} payload={pl.get('name', '')} ({info})")
+    return 0
+
+
 def cmd_show(_: argparse.Namespace) -> int:
     data = load_artifact()
     project_match(data)
@@ -1679,7 +1784,9 @@ def cmd_status(_: argparse.Namespace) -> int:
     checklist = data.get("checklist") or {}
     summary = data.get("summary") or {}
     results = data.get("results") or {}
+    probe_cfg = data.get("probe") or {}
     print(f"Checklist : {checklist.get('id')} {checklist.get('name')}")
+    print(f"Auth mode : {probe_cfg.get('auth_mode', 'session')}")
     print(f"Status    : {checklist.get('status')}")
     print(f"Result    : {summary.get('result')}")
     print(f"Finding   : {summary.get('finding')}")
@@ -1703,7 +1810,7 @@ def cmd_verify(_: argparse.Namespace) -> int:
         errors.append("tool.version tidak sesuai")
     checklist = data.get("checklist") or {}
     if checklist.get("id") != CHECKLIST_ID:
-        errors.append("checklist.id bukan 7-002")
+        errors.append(f"checklist.id bukan {CHECKLIST_ID}")
     results = data.get("results") or {}
     candidates = data.get("candidates") or []
     probes = results.get("probes") or []
@@ -1726,7 +1833,6 @@ def cmd_verify(_: argparse.Namespace) -> int:
         except UnicodeDecodeError:
             errors.append("evidence bukan UTF-8 valid")
 
-    # Verify each probe remains bounded and GET-only.
     for idx, probe in enumerate(probes, start=1):
         request = probe.get("request") or {}
         if str(request.get("method") or "").upper() != "GET":
@@ -1763,36 +1869,59 @@ def cmd_verify(_: argparse.Namespace) -> int:
 
 
 def add_common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
-    parser.add_argument("--max-links", type=int, default=DEFAULT_MAX_LINKS)
-    parser.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH)
-    parser.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
-    parser.add_argument("--max-params-per-url", type=int, default=DEFAULT_MAX_PARAMS_PER_URL)
-    parser.add_argument("--delay-ms", type=int, default=DEFAULT_DELAY_MS)
-    parser.add_argument("--max-probes-per-param", type=int, default=DEFAULT_MAX_PROBES_PER_PARAM)
+    parser.add_argument(
+        "--pre-login",
+        "--no-session",
+        action="store_true",
+        help="Uji halaman sebelum login tanpa memuat session.yaml.",
+    )
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, metavar="SEC", help="Timeout HTTP request.")
+    parser.add_argument("--max-links", type=int, default=DEFAULT_MAX_LINKS, metavar="N", help="Batas link crawl (0 = semua).")
+    parser.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH, metavar="N", help="Kedalaman maksimum crawl.")
+    parser.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES, metavar="N", help="Batas kandidat uji.")
+    parser.add_argument("--max-params-per-url", type=int, default=DEFAULT_MAX_PARAMS_PER_URL, metavar="N", help="Batas parameter per URL/form.")
+    parser.add_argument("--delay-ms", type=int, default=DEFAULT_DELAY_MS, metavar="MS", help="Jeda antar request.")
+    parser.add_argument("--max-probes-per-param", type=int, default=DEFAULT_MAX_PROBES_PER_PARAM, metavar="N", help="Jumlah payload per parameter.")
     parser.add_argument("--browser", action="store_true", help="Aktifkan Playwright browser execution verification.")
-    parser.add_argument("--browser-timeout", type=int, default=DEFAULT_BROWSER_TIMEOUT)
+    parser.add_argument("--browser-timeout", type=int, default=DEFAULT_BROWSER_TIMEOUT, metavar="SEC", help="Timeout browser.")
 
 
 def build_parser() -> argparse.ArgumentParser:
+    examples = """Examples:
+  python scripts/inputvalidation/xss.py init
+  python scripts/inputvalidation/xss.py crawl --pre-login --max-depth 2
+  python scripts/inputvalidation/xss.py analyze --pre-login
+  python scripts/inputvalidation/xss.py list --kind urls --format table
+  python scripts/inputvalidation/xss.py verify
+"""
     parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools XSS assessment (checklist 7-002)."
+        prog="xss.py",
+        description="BrebesKab-CSIRT-Tools XSS assessment (checklist 09-002).",
+        epilog=examples,
+        formatter_class=HelpFormatter,
     )
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="{version,init,list,show,status,verify,crawl,analyze}",
+    )
 
-    sub.add_parser("version", help="Tampilkan versi tool.")
-    sub.add_parser("init", help="Buat artifact xss.yaml.")
+    sub.add_parser("version", help="Tampilkan versi tool.", formatter_class=HelpFormatter)
+    sub.add_parser("init", help="Buat artifact xss.yaml.", formatter_class=HelpFormatter)
+
+    lst = sub.add_parser("list", help="Tampilkan daftar URL/kandidat/probe.", formatter_class=HelpFormatter)
+    lst.add_argument("--kind", choices=["all", "urls", "candidates", "probes"], default="all", metavar="KIND", help="Jenis data.")
+    lst.add_argument("--format", choices=["table", "json", "yaml"], default="table", metavar="FMT", help="Format output.")
 
     for command, help_text in [
         ("crawl", "Crawl same-origin dan identifikasi candidate input."),
         ("analyze", "Crawl + bounded XSS assessment."),
     ]:
-        p = sub.add_parser(command, help=help_text)
+        p = sub.add_parser(command, help=help_text, formatter_class=HelpFormatter)
         add_common(p)
 
-    sub.add_parser("show", help="Tampilkan xss.yaml.")
-    sub.add_parser("status", help="Tampilkan status checklist.")
-    sub.add_parser("verify", help="Validasi artifact dan evidence.")
+    sub.add_parser("show", help="Tampilkan xss.yaml.", formatter_class=HelpFormatter)
+    sub.add_parser("status", help="Tampilkan status checklist.", formatter_class=HelpFormatter)
+    sub.add_parser("verify", help="Validasi artifact dan evidence.", formatter_class=HelpFormatter)
     return parser
 
 
@@ -1807,6 +1936,8 @@ def main() -> int:
             return cmd_version(args)
         if args.command == "init":
             return cmd_init(args)
+        if args.command == "list":
+            return cmd_list(args)
         if args.command == "crawl":
             return cmd_crawl(args)
         if args.command == "analyze":
