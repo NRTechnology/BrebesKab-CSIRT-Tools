@@ -18,13 +18,10 @@ Design:
     - Reads input-validation checklist artifacts from the active project.
     - Does not create or infer new findings.
     - Preserves source assessment states and forensic signals.
-    - Missing artifacts require an explicit operator status and reason.
+    - Non-completed or missing artifacts require an explicit status and reason.
     - CVE correlation is secondary metadata only.
     - Raw evidence remains untouched.
     - Report redaction belongs to the report-generation layer.
-
-This script is intentionally independent from the individual assessment tools.
-It discovers and aggregates their YAML artifacts; it does not rerun them.
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ except ImportError:
     sys.exit(1)
 
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "09-007"
 CHECKLIST_NAME = "Input Validation Summary"
@@ -93,6 +90,14 @@ CHECKLISTS = [
     },
 ]
 
+INCOMPLETE_STATUS_OPTIONS = {
+    "1": "deferred",
+    "2": "skipped",
+    "3": "not_applicable",
+    "4": "pending",
+}
+
+EXEMPT_STATUSES = {"deferred", "skipped", "not_applicable", "not-applicable"}
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 
 
@@ -213,6 +218,20 @@ def normalize_status(data: dict[str, Any]) -> str:
 
     status = str(data.get("status", "")).strip().lower()
     return status or "unknown"
+
+
+def extract_source_reason(data: dict[str, Any]) -> str:
+    for container_key in ("assessment", "checklist", "results", "summary"):
+        container = as_dict(data.get(container_key))
+        for field in ("reason", "skip_reason", "defer_reason", "notes_reason"):
+            val = str(container.get(field, "")).strip()
+            if val:
+                return val
+    for field in ("reason", "note"):
+        val = str(data.get(field, "")).strip()
+        if val:
+            return val
+    return ""
 
 
 def assessment_result(data: dict[str, Any]) -> str:
@@ -359,69 +378,75 @@ def format_source_path(path: Path) -> str:
         return path.resolve().as_posix()
 
 
-def build_checklist_entry(project_path: Path, item: dict[str, str]) -> dict[str, Any]:
-    path = checklist_file(project_path, item)
-    source_str = format_source_path(path)
+def existing_decision(existing_summary: dict[str, Any], checklist_id: str) -> tuple[str, str]:
+    records = as_list(as_dict(existing_summary.get("input_validation")).get("checklists"))
+    for rec in records:
+        row = as_dict(rec)
+        if str(row.get("id", "")).strip() == checklist_id:
+            status = str(row.get("status", "")).strip().lower()
+            reason = str(row.get("reason", "")).strip()
+            if reason:
+                return status, reason
+    return "", ""
 
-    entry: dict[str, Any] = {
-        "id": item["id"],
-        "name": item["name"],
-        "source": source_str,
-        "source_exists": path.exists(),
-        "expected_state": item["expected_state"],
-    }
 
-    if not path.exists():
-        entry["status"] = "missing"
-        entry["assessment_result"] = "missing"
-        entry["finding"] = False
-        entry["requires_review"] = False
-        entry["cve_candidate_count"] = 0
-        entry["cves"] = []
-        entry["reason"] = "Checklist artifact tidak tersedia; status dan alasan harus ditetapkan secara eksplisit oleh operator."
-        return entry
+def prompt_incomplete_checklist(
+    item: dict[str, str],
+    relative_path: str,
+    exists: bool,
+    current_status: str,
+    previous_status: str,
+    previous_reason: str,
+) -> tuple[str, str, str]:
+    print()
+    print("=" * 72)
+    print("[INPUT REQUIRED] Checklist belum berstatus completed.")
+    print(f"Checklist      : {item['id']} - {item['name']}")
+    print(f"Artifact       : {relative_path} (exists={exists})")
+    print(f"Status sumber  : {current_status}")
+    print()
+    print("Pilih status ringkasan / klasifikasi alasan:")
+    print("  1. deferred")
+    print("  2. skipped")
+    print("  3. not_applicable")
+    print("  4. pending")
+    if exists and current_status not in {"missing", "unknown"}:
+        print(f"  0. pertahankan status sumber ({current_status})")
+    print()
 
-    data = load_yaml(path)
-    if not isinstance(data, dict):
-        raise ValueError(f"Artifact {path} memiliki format YAML yang tidak valid.")
+    if previous_reason:
+        print(f"[INFO] Alasan sebelumnya ({previous_status or current_status}): {previous_reason}")
 
-    status = normalize_status(data)
-    result = assessment_result(data)
-    finding = assessment_finding(data)
-    review = assessment_review(data)
-    cves = cves_from_artifact(data)
+    while True:
+        raw = input("Pilihan status (Enter = pertahankan): ").strip()
+        if not raw:
+            chosen_status = previous_status or current_status
+            break
+        if raw == "0" and exists and current_status not in {"missing", "unknown"}:
+            chosen_status = current_status
+            break
+        mapped = INCOMPLETE_STATUS_OPTIONS.get(raw)
+        if mapped:
+            chosen_status = mapped
+            break
+        print("[WARN] Pilihan tidak valid.")
 
-    entry.update(
-        {
-            "status": status,
-            "assessment_result": result,
-            "finding": finding,
-            "requires_review": review,
-            "cve_candidate_count": len(cves),
-            "cves": cves,
-            "source_identity": source_identity(data),
-            "metrics": build_metrics(data),
-        }
-    )
+    while True:
+        prompt_text = (
+            "Alasan (Enter = pertahankan alasan sebelumnya): "
+            if previous_reason
+            else "Alasan wajib diisi: "
+        )
+        reason = input(prompt_text).strip()
+        if not reason and previous_reason:
+            reason = previous_reason
+        if reason:
+            break
+        print("[WARN] Alasan tidak boleh kosong.")
 
-    methodology = as_dict(data.get("methodology"))
-    if methodology:
-        entry["methodology_flags"] = {
-            key: methodology[key]
-            for key in (
-                "same_origin_only",
-                "redirect_following",
-                "get_only_probe_engine",
-                "non_destructive_payloads_only",
-                "automatic_finding",
-                "order_sensitivity_requires_manual_review",
-                "security_impact_required_for_finding",
-                "forensic_evidence_preserved",
-            )
-            if key in methodology
-        }
-
-    return entry
+    print(f"[PASS] {item['id']} -> status={chosen_status} | reason={reason}")
+    print("=" * 72)
+    return chosen_status, reason, "operator_prompt"
 
 
 def build_initial_document(active_project: dict[str, Any]) -> dict[str, Any]:
@@ -488,9 +513,14 @@ def build_initial_document(active_project: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def aggregate(active_project: dict[str, Any]) -> dict[str, Any]:
+def aggregate(
+    active_project: dict[str, Any],
+    existing_summary: dict[str, Any] | None = None,
+    interactive: bool = True,
+) -> dict[str, Any]:
     project_path = active_project_path(active_project)
     data = build_initial_document(active_project)
+    prev_summary = as_dict(existing_summary)
 
     entries: list[dict[str, Any]] = []
     statuses: dict[str, str] = {}
@@ -502,23 +532,137 @@ def aggregate(active_project: dict[str, Any]) -> dict[str, Any]:
     incomplete_count = 0
 
     for item in CHECKLISTS:
-        entry = build_checklist_entry(project_path, item)
-        entries.append(entry)
-        statuses[item["id"]] = str(entry.get("status", "unknown"))
-        cves.update(entry.get("cves", []))
+        path = checklist_file(project_path, item)
+        source_str = format_source_path(path)
+        prev_status, prev_reason = existing_decision(prev_summary, item["id"])
 
-        if entry.get("finding"):
+        entry: dict[str, Any] = {
+            "id": item["id"],
+            "name": item["name"],
+            "source": source_str,
+            "source_exists": path.exists(),
+            "expected_state": item["expected_state"],
+        }
+
+        if not path.exists():
+            missing_count += 1
+            source_reason = prev_reason
+            if interactive and sys.stdin.isatty():
+                chosen_status, reason, decision_source = prompt_incomplete_checklist(
+                    item=item,
+                    relative_path=source_str,
+                    exists=False,
+                    current_status="missing",
+                    previous_status=prev_status,
+                    previous_reason=prev_reason,
+                )
+            else:
+                chosen_status = prev_status if prev_status in INCOMPLETE_STATUS_OPTIONS.values() else "missing"
+                reason = source_reason or "Checklist artifact tidak tersedia; status dan alasan harus ditetapkan secara eksplisit oleh operator."
+                decision_source = "previous_summary" if prev_reason else "default_missing"
+
+            entry.update(
+                {
+                    "source_status": "missing",
+                    "status": chosen_status,
+                    "assessment_result": chosen_status,
+                    "finding": False,
+                    "requires_review": False,
+                    "cve_candidate_count": 0,
+                    "cves": [],
+                    "reason": reason,
+                    "decision_source": decision_source,
+                }
+            )
+            entries.append(entry)
+            statuses[item["id"]] = chosen_status
+            if chosen_status not in EXEMPT_STATUSES:
+                incomplete_count += 1
+            continue
+
+        source_data = load_yaml(path)
+        if not isinstance(source_data, dict):
+            raise ValueError(f"Artifact {path} memiliki format YAML yang tidak valid.")
+
+        raw_status = normalize_status(source_data)
+        result = assessment_result(source_data)
+        finding = assessment_finding(source_data)
+        review = assessment_review(source_data)
+        source_cves = cves_from_artifact(source_data)
+        cves.update(source_cves)
+
+        if finding:
             finding_count += 1
-        if entry.get("requires_review"):
+        if review:
             review_count += 1
 
-        status = str(entry.get("status", "unknown")).lower()
-        if status == "completed":
+        effective_status = raw_status
+        reason = extract_source_reason(source_data)
+        decision_source = "source_artifact"
+
+        if raw_status == "completed":
             completed_count += 1
-        elif status in {"missing", "not_found"}:
-            missing_count += 1
-        elif status not in {"deferred", "skipped", "not_applicable"}:
-            incomplete_count += 1
+        else:
+            if prev_reason and not reason:
+                reason = prev_reason
+                decision_source = "previous_summary"
+
+            if interactive and sys.stdin.isatty():
+                chosen_status, reason, decision_source = prompt_incomplete_checklist(
+                    item=item,
+                    relative_path=source_str,
+                    exists=True,
+                    current_status=raw_status,
+                    previous_status=prev_status,
+                    previous_reason=reason,
+                )
+                effective_status = chosen_status
+            elif not reason:
+                reason = (
+                    f"Checklist berstatus '{raw_status}' pada artifact sumber; "
+                    "alasan belum dicatat."
+                )
+                decision_source = "default_incomplete"
+
+            if effective_status not in EXEMPT_STATUSES:
+                incomplete_count += 1
+
+        entry.update(
+            {
+                "source_status": raw_status,
+                "status": effective_status,
+                "assessment_result": result,
+                "finding": finding,
+                "requires_review": review,
+                "cve_candidate_count": len(source_cves),
+                "cves": source_cves,
+                "source_identity": source_identity(source_data),
+                "metrics": build_metrics(source_data),
+            }
+        )
+        if raw_status != "completed" or reason:
+            entry["reason"] = reason
+            entry["decision_source"] = decision_source
+
+        methodology = as_dict(source_data.get("methodology"))
+        if methodology:
+            entry["methodology_flags"] = {
+                key: methodology[key]
+                for key in (
+                    "same_origin_only",
+                    "redirect_following",
+                    "get_only_probe_engine",
+                    "non_destructive_payloads_only",
+                    "automatic_finding",
+                    "order_sensitivity_requires_manual_review",
+                    "security_impact_required_for_finding",
+                    "forensic_evidence_preserved",
+                )
+                if key in methodology
+            }
+
+        entries.append(entry)
+        statuses[item["id"]] = effective_status
 
     source_status = {"active_project": "completed", **statuses}
     all_assessments_available = missing_count == 0 and incomplete_count == 0
@@ -584,9 +728,10 @@ def cmd_init(ctx: dict[str, Any]) -> int:
     return 0
 
 
-def cmd_generate(ctx: dict[str, Any]) -> int:
+def cmd_generate(ctx: dict[str, Any], interactive: bool = True) -> int:
     path = summary_file(ctx)
-    data = aggregate(ctx)
+    existing = load_yaml(path) if path.exists() else None
+    data = aggregate(ctx, existing_summary=existing if isinstance(existing, dict) else None, interactive=interactive)
     save_yaml(path, data)
 
     assessment = data["assessment"]
@@ -699,19 +844,23 @@ def cmd_verify(ctx: dict[str, Any]) -> int:
 
     for item in entries:
         entry = as_dict(item)
+        eid = entry.get("id", "?")
         if not entry.get("source"):
-            errors.append(f"Source kosong untuk {entry.get('id', '?')}.")
+            errors.append(f"Source kosong untuk {eid}.")
         if "source_exists" not in entry:
-            errors.append(f"source_exists tidak ada untuk {entry.get('id', '?')}.")
+            errors.append(f"source_exists tidak ada untuk {eid}.")
+        status = str(entry.get("status", "")).strip().lower()
         if not entry.get("source_exists"):
-            if not entry.get("reason"):
-                errors.append(f"Artifact {entry.get('id', '?')} hilang tetapi reason tidak ada.")
+            if not str(entry.get("reason", "")).strip():
+                errors.append(f"Artifact {eid} hilang tetapi reason tidak ada.")
             if entry.get("finding") is not False:
-                errors.append(f"Artifact {entry.get('id', '?')} yang hilang tidak boleh menjadi finding otomatis.")
+                errors.append(f"Artifact {eid} yang hilang tidak boleh menjadi finding otomatis.")
+        elif status != "completed" and not str(entry.get("reason", "")).strip():
+            errors.append(f"Checklist {eid} belum completed tetapi reason kosong.")
         if not isinstance(entry.get("finding"), bool):
-            errors.append(f"finding harus boolean untuk {entry.get('id', '?')}.")
+            errors.append(f"finding harus boolean untuk {eid}.")
         if not isinstance(entry.get("requires_review"), bool):
-            errors.append(f"requires_review harus boolean untuk {entry.get('id', '?')}.")
+            errors.append(f"requires_review harus boolean untuk {eid}.")
 
     assessment = as_dict(data.get("assessment"))
     for key in ("finding_count", "review_count", "missing_count", "incomplete_count", "completed_count", "cve_count"):
@@ -765,7 +914,7 @@ Input Validation Summary v{VERSION}
 
 Usage:
   python scripts/inputvalidation/summary.py [--project ID] init
-  python scripts/inputvalidation/summary.py [--project ID] generate
+  python scripts/inputvalidation/summary.py [--project ID] [--non-interactive] generate
   python scripts/inputvalidation/summary.py [--project ID] show
   python scripts/inputvalidation/summary.py [--project ID] verify
   python scripts/inputvalidation/summary.py [--project ID] status
@@ -775,8 +924,9 @@ Usage:
     )
 
 
-def parse_args(argv: list[str]) -> tuple[str | None, str]:
+def parse_args(argv: list[str]) -> tuple[str | None, bool, str]:
     project_override: str | None = None
+    interactive = True
     command = "help"
     i = 0
     while i < len(argv):
@@ -789,13 +939,17 @@ def parse_args(argv: list[str]) -> tuple[str | None, str]:
             project_override = arg.split("=", 1)[1]
             i += 1
             continue
+        if arg == "--non-interactive":
+            interactive = False
+            i += 1
+            continue
         command = arg.strip().lower()
         i += 1
-    return project_override, command
+    return project_override, interactive, command
 
 
 def main() -> int:
-    project_override, command = parse_args(sys.argv[1:])
+    project_override, interactive, command = parse_args(sys.argv[1:])
 
     if command == "version":
         return cmd_version()
@@ -808,7 +962,7 @@ def main() -> int:
         if command == "init":
             return cmd_init(ctx)
         if command == "generate":
-            return cmd_generate(ctx)
+            return cmd_generate(ctx, interactive=interactive)
         if command == "show":
             return cmd_show(ctx)
         if command == "verify":
