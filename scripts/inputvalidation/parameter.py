@@ -3,7 +3,7 @@
 BrebesKab-CSIRT-Tools
 HTTP Parameter Pollution (HPP)
 
-Checklist : 07-006
+Checklist : 09-006
 Version   : 1.0.2
 Schema    : 1.0
 
@@ -50,7 +50,7 @@ import yaml
 SCRIPT_NAME = "BrebesKab-CSIRT-Tools HTTP Parameter Pollution"
 SCRIPT_VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "07-006"
+CHECKLIST_ID = "09-006"
 CHECKLIST_NAME = "HTTP Parameter Pollution"
 
 DEFAULT_PROJECT_ID = "PENTEST-2026-002"
@@ -175,7 +175,7 @@ def resolve_project_id(arg_project: Optional[str] = None) -> str:
 
 def project_paths(project_id: str) -> Dict[str, Path]:
     project_dir = PROJECTS_DIR / project_id
-    artifact_dir = project_dir / "07-input-validation" / "parameter"
+    artifact_dir = project_dir / "09-input-validation" / "parameter"
     evidence_dir = artifact_dir / "evidence"
     return {
         "project_dir": project_dir,

@@ -4,13 +4,13 @@ BrebesKab-CSIRT-Tools
 Input Validation Summary
 
 Checklist:
-    9-001 SQL Injection
-    9-002 Cross-Site Scripting (XSS)
-    9-003 Command Injection
-    9-004 Path Traversal
-    9-005 Expression / Template / Parser Injection
-    9-006 HTTP Parameter Pollution
-    9-007 Input Validation Summary
+    09-001 SQL Injection
+    09-002 Cross-Site Scripting (XSS)
+    09-003 Command Injection
+    09-004 Path Traversal
+    09-005 Expression / Template / Parser Injection
+    09-006 HTTP Parameter Pollution
+    09-007 Input Validation Summary
 
 Design:
     - Aggregation only.
@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import re
 import sys
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,50 +42,50 @@ except ImportError:
     sys.exit(1)
 
 
-VERSION = "1.0.2"
+VERSION = "1.0.4"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "9-007"
+CHECKLIST_ID = "09-007"
 CHECKLIST_NAME = "Input Validation Summary"
 PHASE = "09 Input Validation"
 
 CHECKLISTS = [
     {
-        "id": "9-001",
+        "id": "09-001",
         "name": "SQL Injection",
         "directory": "sqli",
         "filename": "sqli.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "9-002",
+        "id": "09-002",
         "name": "Cross-Site Scripting (XSS)",
         "directory": "xss",
         "filename": "xss.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "9-003",
+        "id": "09-003",
         "name": "Command Injection",
         "directory": "command",
         "filename": "command.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "9-004",
+        "id": "09-004",
         "name": "Path Traversal",
         "directory": "traversal",
         "filename": "traversal.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "9-005",
+        "id": "09-005",
         "name": "Expression / Template / Parser Injection",
         "directory": "injection",
         "filename": "injection.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "9-006",
+        "id": "09-006",
         "name": "HTTP Parameter Pollution",
         "directory": "parameter",
         "filename": "parameter.yaml",
@@ -102,7 +101,6 @@ def now_iso() -> str:
 
 
 def repo_root() -> Path:
-    # scripts/inputvalidation/summary.py -> inputvalidation -> scripts -> repo
     return Path(__file__).resolve().parents[2]
 
 
@@ -115,7 +113,7 @@ def active_project_file() -> Path:
 
 
 def load_yaml(path: Path) -> Any:
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8-sig") as handle:
         return yaml.safe_load(handle)
 
 
@@ -131,22 +129,36 @@ def save_yaml(path: Path, data: dict[str, Any]) -> None:
         )
 
 
-def load_active_project() -> dict[str, Any]:
+def load_project_context(project_override: str | None = None) -> dict[str, Any]:
     path = active_project_file()
+    active_data: dict[str, Any] = {}
+    if path.exists():
+        loaded = load_yaml(path)
+        if isinstance(loaded, dict):
+            active_data = loaded
+
+    if project_override and project_override.strip():
+        pid = project_override.strip()
+        proj_path = repo_root() / "projects" / pid
+        return {
+            "project_id": pid,
+            "project_path": str(proj_path),
+            "application": str(active_data.get("application", "")).strip(),
+            "target": str(active_data.get("target", "")).strip(),
+            "environment": str(active_data.get("environment", "")).strip(),
+            "assessment_type": str(active_data.get("assessment_type", "")).strip(),
+        }
+
     if not path.exists():
         raise FileNotFoundError(f"Active project file tidak ditemukan: {path}")
 
-    data = load_yaml(path)
-    if not isinstance(data, dict):
-        raise ValueError("Active project file memiliki format yang tidak valid.")
-
-    project_id = str(data.get("project_id", "")).strip()
-    project_path = str(data.get("project_path", "")).strip()
+    project_id = str(active_data.get("project_id", "")).strip()
+    project_path = str(active_data.get("project_path", "")).strip()
     if not project_id:
         raise ValueError("project_id tidak ditemukan pada active-project.yaml.")
     if not project_path:
         raise ValueError("project_path tidak ditemukan pada active-project.yaml.")
-    return data
+    return active_data
 
 
 def active_project_path(active_project: dict[str, Any]) -> Path:
@@ -157,9 +169,8 @@ def active_project_path(active_project: dict[str, Any]) -> Path:
     return path.resolve()
 
 
-def summary_file() -> Path:
-    active_project = load_active_project()
-    return active_project_path(active_project) / "09-input-validation" / "summary" / "summary.yaml"
+def summary_file(project_context: dict[str, Any]) -> Path:
+    return active_project_path(project_context) / "09-input-validation" / "summary" / "summary.yaml"
 
 
 def checklist_file(project_path: Path, item: dict[str, str]) -> Path:
@@ -185,13 +196,6 @@ def normalize_bool(value: Any) -> bool:
 
 
 def normalize_status(data: dict[str, Any]) -> str:
-    """Read completion state across the two artifact schemas used in input validation.
-
-    Older 9-001/9-002/9-003/9-004 artifacts keep status in
-    checklist.status, while newer 9-005/9-006 artifacts keep it in
-    results.status.  The summary must treat both as authoritative source
-    states rather than marking the latter as incomplete.
-    """
     checklist = as_dict(data.get("checklist"))
     status = str(checklist.get("status", "")).strip().lower()
     if status:
@@ -222,8 +226,6 @@ def assessment_result(data: dict[str, Any]) -> str:
     if result:
         return result
 
-    # Newer input-validation artifacts may omit a top-level assessment/summary and
-    # expose only results.findings + results.requires_review.
     results = as_dict(data.get("results"))
     finding = results.get("findings")
     review = results.get("requires_review")
@@ -284,10 +286,10 @@ def source_identity(data: dict[str, Any]) -> dict[str, Any]:
     checklist = as_dict(data.get("checklist"))
     target = as_dict(data.get("target"))
 
-    script_name = str(tool.get("script", "") or script.get("script", "")).strip()
+    script_name = str(tool.get("script", "") or script.get("name", "") or script.get("script", "")).strip()
     version = str(tool.get("version", "") or script.get("version", "")).strip()
-    checklist_id = str(checklist.get("id", "")).strip()
-    checklist_name = str(checklist.get("name", "") or checklist.get("checklist", "")).strip()
+    checklist_id = str(checklist.get("id", "") or script.get("checklist_id", "")).strip()
+    checklist_name = str(checklist.get("name", "") or checklist.get("checklist", "") or script.get("checklist", "")).strip()
     assessment_type = str(target.get("assessment_type", "") or target.get("mode", "")).strip()
 
     return {
@@ -336,7 +338,6 @@ def numeric_result(data: dict[str, Any], keys: tuple[str, ...]) -> int:
 
 
 def build_metrics(data: dict[str, Any]) -> dict[str, int]:
-    """Collect common forensic/assessment counters without changing source data."""
     return {
         "links": numeric_result(data, ("links", "links_discovered", "same_origin_links")),
         "query_candidates": numeric_result(data, ("query_candidates", "query_parameter_candidates")),
@@ -351,20 +352,26 @@ def build_metrics(data: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def format_source_path(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo_root()).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
 def build_checklist_entry(project_path: Path, item: dict[str, str]) -> dict[str, Any]:
     path = checklist_file(project_path, item)
-    relative = path.relative_to(repo_root()).as_posix()
+    source_str = format_source_path(path)
 
     entry: dict[str, Any] = {
         "id": item["id"],
         "name": item["name"],
-        "source": relative,
+        "source": source_str,
         "source_exists": path.exists(),
         "expected_state": item["expected_state"],
     }
 
     if not path.exists():
-        # Do not invent a finding or assessment state for a missing artifact.
         entry["status"] = "missing"
         entry["assessment_result"] = "missing"
         entry["finding"] = False
@@ -397,7 +404,6 @@ def build_checklist_entry(project_path: Path, item: dict[str, str]) -> dict[str,
         }
     )
 
-    # Preserve useful high-level signals, without copying raw evidence into summary.
     methodology = as_dict(data.get("methodology"))
     if methodology:
         entry["methodology_flags"] = {
@@ -441,7 +447,7 @@ def build_initial_document(active_project: dict[str, Any]) -> dict[str, Any]:
             "assessment_type": str(active_project.get("assessment_type", "")).strip(),
         },
         "methodology": {
-            "description": "Aggregation-only summary of Input Validation checklists 9-001 through 9-006.",
+            "description": "Aggregation-only summary of Input Validation checklists 09-001 through 09-006.",
             "active_project_source": ".runtime/active-project.yaml",
             "source_artifacts_authoritative": True,
             "network_requests": False,
@@ -531,7 +537,6 @@ def aggregate(active_project: dict[str, Any]) -> dict[str, Any]:
         "active_project": "completed",
         "checklists": source_status,
     }
-    # Keep the same compact top-level status map for easy machine consumption.
     for key, value in statuses.items():
         data["source_status"][key] = value
 
@@ -559,39 +564,36 @@ def cmd_version() -> int:
     print(f"Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"Phase     : {PHASE}")
     print(f"Schema    : {SCHEMA_VERSION}")
-    print("Sources   : 9-001 through 9-006")
+    print("Sources   : 09-001 through 09-006")
     print("Boundary  : aggregation only; no active probing")
     return 0
 
 
-def cmd_init() -> int:
-    active_project = load_active_project()
-    path = summary_file()
-
+def cmd_init(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
     if path.exists():
         print("[INFO] Input Validation Summary sudah ada.")
         print(f"[INFO] File : {path}")
         return 0
 
-    save_yaml(path, build_initial_document(active_project))
+    save_yaml(path, build_initial_document(ctx))
     print("[PASS] Input Validation Summary artifact siap.")
     print(f"[PASS] Checklist : {CHECKLIST_ID} {CHECKLIST_NAME}")
-    print(f"[PASS] Project   : {active_project['project_id']}")
+    print(f"[PASS] Project   : {ctx['project_id']}")
     print(f"[PASS] File      : {path}")
     return 0
 
 
-def cmd_generate() -> int:
-    active_project = load_active_project()
-    path = summary_file()
-    data = aggregate(active_project)
+def cmd_generate(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
+    data = aggregate(ctx)
     save_yaml(path, data)
 
     assessment = data["assessment"]
     entries = data["input_validation"]["checklists"]
 
     print("[PASS] Input Validation Summary generate selesai.")
-    print(f"[PASS] Project     : {active_project['project_id']}")
+    print(f"[PASS] Project     : {ctx['project_id']}")
     print(f"[PASS] Checklists  : {len(entries)}")
     print(f"[PASS] Completed   : {assessment['completed_count']}")
     print(f"[PASS] Missing     : {assessment['missing_count']}")
@@ -604,8 +606,8 @@ def cmd_generate() -> int:
     return 0
 
 
-def cmd_show() -> int:
-    path = summary_file()
+def cmd_show(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
     if not path.exists():
         print("[FAIL] Input Validation Summary belum diinisialisasi.")
         return 1
@@ -615,19 +617,17 @@ def cmd_show() -> int:
     return 0
 
 
-def cmd_status() -> int:
-    active_project = load_active_project()
-    path = summary_file()
-
+def cmd_status(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
     if not path.exists():
-        print(f"Project ID : {active_project['project_id']}")
+        print(f"Project ID : {ctx['project_id']}")
         print("Status     : not-initialized")
         return 0
 
     data = load_yaml(path)
     checklist = as_dict(data.get("checklist"))
     assessment = as_dict(data.get("assessment"))
-    print(f"Project ID : {active_project['project_id']}")
+    print(f"Project ID : {ctx['project_id']}")
     print(f"Status     : {checklist.get('status', 'unknown')}")
     print(f"Assessment : {assessment.get('result', 'unknown')}")
     print(f"Findings   : {assessment.get('finding_count', 0)}")
@@ -636,8 +636,8 @@ def cmd_status() -> int:
     return 0
 
 
-def cmd_verify() -> int:
-    path = summary_file()
+def cmd_verify(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
     if not path.exists():
         print("[FAIL] Input Validation Summary belum diinisialisasi.")
         return 1
@@ -695,7 +695,7 @@ def cmd_verify() -> int:
     expected_ids = [item["id"] for item in CHECKLISTS]
     actual_ids = [str(as_dict(item).get("id", "")) for item in entries]
     if actual_ids != expected_ids:
-        errors.append("Urutan/ID checklist tidak sesuai 9-001 sampai 9-006.")
+        errors.append("Urutan/ID checklist tidak sesuai 09-001 sampai 09-006.")
 
     for item in entries:
         entry = as_dict(item)
@@ -715,7 +715,7 @@ def cmd_verify() -> int:
 
     assessment = as_dict(data.get("assessment"))
     for key in ("finding_count", "review_count", "missing_count", "incomplete_count", "completed_count", "cve_count"):
-        if not isinstance(assessment.get(key), int):
+        if type(assessment.get(key)) is not int:
             errors.append(f"Assessment {key} harus integer.")
 
     if errors:
@@ -724,8 +724,6 @@ def cmd_verify() -> int:
             print(f"[FAIL] {error}")
         return 1
 
-    # Verify does not recalculate or mutate source artifacts. It only marks the
-    # already-generated summary as completed after structural validation.
     checklist["status"] = "completed"
     data["checklist"] = checklist
     save_yaml(path, data)
@@ -749,8 +747,8 @@ def cmd_verify() -> int:
     return 0 if encoding_ok else 1
 
 
-def cmd_remove() -> int:
-    path = summary_file()
+def cmd_remove(ctx: dict[str, Any]) -> int:
+    path = summary_file(ctx)
     if not path.exists():
         print("[INFO] Input Validation Summary belum ada.")
         return 0
@@ -766,64 +764,59 @@ def print_help() -> None:
 Input Validation Summary v{VERSION}
 
 Usage:
-  python scripts/inputvalidation/summary.py init
-  python scripts/inputvalidation/summary.py generate
-  python scripts/inputvalidation/summary.py show
-  python scripts/inputvalidation/summary.py verify
-  python scripts/inputvalidation/summary.py status
-  python scripts/inputvalidation/summary.py remove
+  python scripts/inputvalidation/summary.py [--project ID] init
+  python scripts/inputvalidation/summary.py [--project ID] generate
+  python scripts/inputvalidation/summary.py [--project ID] show
+  python scripts/inputvalidation/summary.py [--project ID] verify
+  python scripts/inputvalidation/summary.py [--project ID] status
+  python scripts/inputvalidation/summary.py [--project ID] remove
   python scripts/inputvalidation/summary.py version
-
-Commands:
-  init      Create summary.yaml.
-  generate  Aggregate 9-001 through 9-006 artifacts.
-  show      Show the complete summary document.
-  verify    Validate the summary and mark completed.
-  status    Show lifecycle and aggregate assessment status.
-  remove    Remove summary.yaml.
-  version   Show script version.
-
-Aggregation:
-  9-001  SQL Injection
-  9-002  Cross-Site Scripting (XSS)
-  9-003  Command Injection
-  9-004  Path Traversal
-  9-005  Expression / Template / Parser Injection
-  9-006  HTTP Parameter Pollution
-
-Boundary:
-  Aggregation only.
-  No network requests.
-  No active probing.
-  No new findings inferred.
-  Source assessment states remain authoritative.
-  CVE correlation is secondary metadata only.
 """
     )
 
 
+def parse_args(argv: list[str]) -> tuple[str | None, str]:
+    project_override: str | None = None
+    command = "help"
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--project" and i + 1 < len(argv):
+            project_override = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--project="):
+            project_override = arg.split("=", 1)[1]
+            i += 1
+            continue
+        command = arg.strip().lower()
+        i += 1
+    return project_override, command
+
+
 def main() -> int:
-    command = sys.argv[1].strip().lower() if len(sys.argv) > 1 else "help"
+    project_override, command = parse_args(sys.argv[1:])
 
     if command == "version":
         return cmd_version()
+    if command in {"help", "-h", "--help"}:
+        print_help()
+        return 0
 
     try:
+        ctx = load_project_context(project_override)
         if command == "init":
-            return cmd_init()
+            return cmd_init(ctx)
         if command == "generate":
-            return cmd_generate()
+            return cmd_generate(ctx)
         if command == "show":
-            return cmd_show()
+            return cmd_show(ctx)
         if command == "verify":
-            return cmd_verify()
+            return cmd_verify(ctx)
         if command == "status":
-            return cmd_status()
+            return cmd_status(ctx)
         if command == "remove":
-            return cmd_remove()
-        if command in {"help", "-h", "--help"}:
-            print_help()
-            return 0
+            return cmd_remove(ctx)
 
         print(f"[ERROR] Command tidak dikenal: {command}")
         print_help()
