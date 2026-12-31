@@ -4,14 +4,14 @@ BrebesKab-CSIRT-Tools
 Authentication Summary
 
 Checklist:
-    5-001 Authentication Login
-    5-002 Session Management
-    5-003 Logout / Session Invalidation
-    5-004 Password Policy
-    5-005 Password Recovery
-    5-006 Brute-Force / Rate-Limit Protection
-    5-007 MFA
-    5-008 Authentication Summary
+    06-001 Brute-Force / Rate-Limit Protection
+    06-002 Authentication Login
+    06-003 Session Management
+    06-004 Logout / Session Invalidation
+    06-005 Password Policy
+    06-006 Password Recovery
+    06-007 MFA
+    06-008 Authentication Summary
 
 Design:
     - Aggregation only.
@@ -44,55 +44,56 @@ except ImportError:
 
 VERSION = "1.0.2"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "5-008"
+CHECKLIST_ID = "06-008"
 CHECKLIST_NAME = "Authentication Summary"
-PHASE = "05 Authentication"
+PHASE = "06 Authentication"
+PHASE_DIR = "06-authentication"
 
 CHECKLISTS = [
     {
-        "id": "5-001",
-        "name": "Authentication Login",
-        "directory": "login",
-        "filename": "login.yaml",
-        "expected_state": "completed",
-    },
-    {
-        "id": "5-002",
-        "name": "Session Management",
-        "directory": "session",
-        "filename": "session.yaml",
-        "expected_state": "completed",
-    },
-    {
-        "id": "5-003",
-        "name": "Logout / Session Invalidation",
-        "directory": "logout",
-        "filename": "logout.yaml",
-        "expected_state": "completed",
-    },
-    {
-        "id": "5-004",
-        "name": "Password Policy",
-        "directory": "password",
-        "filename": "password.yaml",
-        "expected_state": "deferred",
-    },
-    {
-        "id": "5-005",
-        "name": "Password Recovery",
-        "directory": "recovery",
-        "filename": "recovery.yaml",
-        "expected_state": "deferred",
-    },
-    {
-        "id": "5-006",
+        "id": "06-001",
         "name": "Brute-Force / Rate-Limit Protection",
         "directory": "bruteforce",
         "filename": "bruteforce.yaml",
         "expected_state": "completed",
     },
     {
-        "id": "5-007",
+        "id": "06-002",
+        "name": "Authentication Login",
+        "directory": "login",
+        "filename": "login.yaml",
+        "expected_state": "completed",
+    },
+    {
+        "id": "06-003",
+        "name": "Session Management",
+        "directory": "session",
+        "filename": "session.yaml",
+        "expected_state": "completed",
+    },
+    {
+        "id": "06-004",
+        "name": "Logout / Session Invalidation",
+        "directory": "logout",
+        "filename": "logout.yaml",
+        "expected_state": "completed",
+    },
+    {
+        "id": "06-005",
+        "name": "Password Policy",
+        "directory": "password",
+        "filename": "password.yaml",
+        "expected_state": "skipped",
+    },
+    {
+        "id": "06-006",
+        "name": "Password Recovery",
+        "directory": "recovery",
+        "filename": "recovery.yaml",
+        "expected_state": "skipped",
+    },
+    {
+        "id": "06-007",
         "name": "MFA",
         "directory": "mfa",
         "filename": "mfa.yaml",
@@ -201,7 +202,7 @@ def summary_file() -> Path:
 
     return (
         project_path
-        / "05-authentication"
+        / PHASE_DIR
         / "summary"
         / "summary.yaml"
     )
@@ -213,7 +214,7 @@ def checklist_file(
 ) -> Path:
     return (
         project_path
-        / "05-authentication"
+        / PHASE_DIR
         / item["directory"]
         / item["filename"]
     )
@@ -478,7 +479,7 @@ def build_initial_document(
         "methodology": {
             "description": (
                 "Aggregation-only summary of Authentication "
-                "checklists 5-001 through 5-007."
+                "checklists 06-001 through 06-007."
             ),
             "active_project_source": (
                 ".runtime/active-project.yaml"
@@ -576,15 +577,15 @@ def build_initial_document(
                 "CVE/version correlation hanya secondary metadata."
             ),
             (
-                "5-004 Password Policy berstatus deferred "
+                "06-005 Password Policy berstatus skipped "
                 "sesuai assessment plan."
             ),
             (
-                "5-005 Password Recovery berstatus deferred "
+                "06-006 Password Recovery berstatus skipped "
                 "sesuai assessment plan."
             ),
             (
-                "5-007 MFA berstatus skipped/not_applicable "
+                "06-007 MFA berstatus skipped/not_applicable "
                 "karena aplikasi tidak memiliki MFA."
             ),
             (
@@ -599,7 +600,6 @@ def build_initial_document(
         "generated_at": now_iso(),
         "updated_at": now_iso(),
     }
-
 
 
 MISSING_STATUS_OPTIONS = {
@@ -1615,13 +1615,13 @@ Commands:
   version   Show script version.
 
 Aggregation:
-  5-001  Authentication Login
-  5-002  Session Management
-  5-003  Logout / Session Invalidation
-  5-004  Password Policy
-  5-005  Password Recovery
-  5-006  Brute-Force / Rate-Limit Protection
-  5-007  MFA
+  06-001  Brute-Force / Rate-Limit Protection
+  06-002  Authentication Login
+  06-003  Session Management
+  06-004  Logout / Session Invalidation
+  06-005  Password Policy
+  06-006  Password Recovery
+  06-007  MFA
 
 State handling:
   completed
@@ -1654,16 +1654,16 @@ def main() -> int:
             f"authentication summary.py v{VERSION}"
         )
         print(
-            "Phase    : 05 Authentication"
+            f"Phase    : {PHASE}"
         )
         print(
-            "Item     : 5-008 Authentication Summary"
+            f"Item     : {CHECKLIST_ID} {CHECKLIST_NAME}"
         )
         print(
             "Schema   : 1.0"
         )
         print(
-            "Sources  : 5-001 through 5-007"
+            "Sources  : 06-001 through 06-007"
         )
         print(
             "Boundary : aggregation only; no active probing"
