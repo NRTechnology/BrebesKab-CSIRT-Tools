@@ -42,7 +42,7 @@ except ImportError:
     sys.exit(1)
 
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 SCHEMA_VERSION = "1.0"
 CHECKLIST_ID = "06-008"
 CHECKLIST_NAME = "Authentication Summary"
@@ -103,11 +103,16 @@ CHECKLISTS = [
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 
+MISSING_STATUS_OPTIONS = {
+    "1": "deferred",
+    "2": "skipped",
+    "3": "not_applicable",
+    "4": "pending",
+}
+
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(
-        timespec="seconds"
-    )
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def repo_root() -> Path:
@@ -135,12 +140,7 @@ def load_yaml(path: Path) -> Any:
 
 def save_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    with path.open(
-        "w",
-        encoding="utf-8",
-        newline="\n",
-    ) as handle:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
         yaml.safe_dump(
             data,
             handle,
@@ -152,309 +152,156 @@ def save_yaml(path: Path, data: dict[str, Any]) -> None:
 
 def load_active_project() -> dict[str, Any]:
     path = active_project_file()
-
     if not path.exists():
-        raise FileNotFoundError(
-            f"Active project file tidak ditemukan: {path}"
-        )
+        raise FileNotFoundError(f"Active project file tidak ditemukan: {path}")
 
     data = load_yaml(path)
-
     if not isinstance(data, dict):
-        raise ValueError(
-            "Active project file memiliki format yang tidak valid."
-        )
+        raise ValueError("Active project file memiliki format yang tidak valid.")
 
     project_id = str(data.get("project_id", "")).strip()
     project_path = str(data.get("project_path", "")).strip()
 
     if not project_id:
-        raise ValueError(
-            "project_id tidak ditemukan pada active-project.yaml."
-        )
-
+        raise ValueError("project_id tidak ditemukan pada active-project.yaml.")
     if not project_path:
-        raise ValueError(
-            "project_path tidak ditemukan pada active-project.yaml."
-        )
+        raise ValueError("project_path tidak ditemukan pada active-project.yaml.")
 
     return data
 
 
-def active_project_path(
-    active_project: dict[str, Any],
-) -> Path:
-    raw = str(
-        active_project.get("project_path", "")
-    ).strip()
-
+def active_project_path(active_project: dict[str, Any]) -> Path:
+    raw = str(active_project.get("project_path", "")).strip()
     path = Path(raw)
-
     if not path.is_absolute():
         path = repo_root() / path
-
     return path.resolve()
 
 
 def summary_file() -> Path:
     active_project = load_active_project()
     project_path = active_project_path(active_project)
-
-    return (
-        project_path
-        / PHASE_DIR
-        / "summary"
-        / "summary.yaml"
-    )
+    return project_path / PHASE_DIR / "summary" / "summary.yaml"
 
 
-def checklist_file(
-    project_path: Path,
-    item: dict[str, str],
-) -> Path:
-    return (
-        project_path
-        / PHASE_DIR
-        / item["directory"]
-        / item["filename"]
-    )
+def checklist_file(project_path: Path, item: dict[str, str]) -> Path:
+    return project_path / PHASE_DIR / item["directory"] / item["filename"]
 
 
 def normalize_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
-
     if isinstance(value, int):
         return value == 1
-
     if isinstance(value, str):
-        return value.strip().lower() in {
-            "true",
-            "yes",
-            "y",
-            "1",
-            "pass",
-        }
-
+        return value.strip().lower() in {"true", "yes", "y", "1", "pass"}
     return False
 
 
-def normalize_status(
-    data: dict[str, Any],
-) -> str:
+def normalize_status(data: dict[str, Any]) -> str:
     checklist = data.get("checklist", {})
-
     if isinstance(checklist, dict):
-        status = str(
-            checklist.get("status", "")
-        ).strip().lower()
-
+        status = str(checklist.get("status", "")).strip().lower()
         if status:
             return status
 
-    status = str(
-        data.get("status", "")
-    ).strip().lower()
-
+    status = str(data.get("status", "")).strip().lower()
     return status or "unknown"
 
 
-def assessment_result(
-    data: dict[str, Any],
-) -> str:
+def assessment_result(data: dict[str, Any]) -> str:
     assessment = data.get("assessment", {})
-
     if isinstance(assessment, dict):
-        result = str(
-            assessment.get("result", "")
-        ).strip().lower()
-
+        result = str(assessment.get("result", "")).strip().lower()
         if result:
             return result
 
     summary = data.get("summary", {})
-
     if isinstance(summary, dict):
-        result = str(
-            summary.get("result", "")
-        ).strip().lower()
-
+        result = str(summary.get("result", "")).strip().lower()
         if result:
             return result
 
     return "unknown"
 
 
-def source_finding(
-    data: dict[str, Any],
-) -> bool:
+def source_finding(data: dict[str, Any]) -> bool:
     assessment = data.get("assessment", {})
-
-    if isinstance(assessment, dict):
-        if "finding" in assessment:
-            return normalize_bool(
-                assessment.get("finding")
-            )
+    if isinstance(assessment, dict) and "finding" in assessment:
+        return normalize_bool(assessment.get("finding"))
 
     summary = data.get("summary", {})
-
-    if isinstance(summary, dict):
-        if "finding" in summary:
-            return normalize_bool(
-                summary.get("finding")
-            )
+    if isinstance(summary, dict) and "finding" in summary:
+        return normalize_bool(summary.get("finding"))
 
     return False
 
 
-def source_requires_review(
-    data: dict[str, Any],
-) -> bool:
+def source_requires_review(data: dict[str, Any]) -> bool:
     assessment = data.get("assessment", {})
-
-    if isinstance(assessment, dict):
-        if "requires_review" in assessment:
-            return normalize_bool(
-                assessment.get("requires_review")
-            )
+    if isinstance(assessment, dict) and "requires_review" in assessment:
+        return normalize_bool(assessment.get("requires_review"))
 
     summary = data.get("summary", {})
-
-    if isinstance(summary, dict):
-        if "requires_review" in summary:
-            return normalize_bool(
-                summary.get("requires_review")
-            )
+    if isinstance(summary, dict) and "requires_review" in summary:
+        return normalize_bool(summary.get("requires_review"))
 
     return False
 
 
-def source_cve_candidates(
-    data: dict[str, Any],
-) -> list[dict[str, Any]]:
-    correlation = data.get(
-        "cve_correlation",
-        {},
-    )
-
+def source_cve_candidates(data: dict[str, Any]) -> list[dict[str, Any]]:
+    correlation = data.get("cve_correlation", {})
     if not isinstance(correlation, dict):
         return []
 
-    candidates = correlation.get(
-        "candidates",
-        [],
-    )
-
+    candidates = correlation.get("candidates", [])
     if not isinstance(candidates, list):
         return []
 
-    return [
-        item
-        for item in candidates
-        if isinstance(item, dict)
-    ]
+    return [item for item in candidates if isinstance(item, dict)]
 
 
-def extract_cve_ids(
-    data: dict[str, Any],
-) -> list[str]:
+def extract_cve_ids(data: dict[str, Any]) -> list[str]:
     found: set[str] = set()
 
     for candidate in source_cve_candidates(data):
-        cve_id = str(
-            candidate.get("cve_id", "")
-        ).strip().upper()
-
+        cve_id = str(candidate.get("cve_id", "")).strip().upper()
         if cve_id and CVE_RE.fullmatch(cve_id):
             found.add(cve_id)
 
-    correlation = data.get(
-        "cve_correlation",
-        {},
-    )
-
+    correlation = data.get("cve_correlation", {})
     if isinstance(correlation, dict):
-        raw_text = str(correlation)
-
-        for match in CVE_RE.findall(raw_text):
+        for match in CVE_RE.findall(str(correlation)):
             found.add(match.upper())
 
     return sorted(found)
 
 
-def extract_source_identity(
-    data: dict[str, Any],
-) -> dict[str, Any]:
+def extract_source_identity(data: dict[str, Any]) -> dict[str, Any]:
     tool = data.get("tool", {})
     checklist = data.get("checklist", {})
     target = data.get("target", {})
 
     if not isinstance(tool, dict):
         tool = {}
-
     if not isinstance(checklist, dict):
         checklist = {}
-
     if not isinstance(target, dict):
         target = {}
 
     return {
-        "script": str(
-            tool.get("script", "")
-        ).strip(),
-        "version": str(
-            tool.get("version", "")
-        ).strip(),
-        "checklist_id": str(
-            checklist.get("id", "")
-        ).strip(),
-        "checklist_name": str(
-            checklist.get("name", "")
-        ).strip(),
-        "assessment_type": str(
-            target.get("assessment_type", "")
-        ).strip(),
+        "script": str(tool.get("script", "")).strip(),
+        "version": str(tool.get("version", "")).strip(),
+        "checklist_id": str(checklist.get("id", "")).strip(),
+        "checklist_name": str(checklist.get("name", "")).strip(),
+        "assessment_type": str(target.get("assessment_type", "")).strip(),
     }
 
 
-def build_initial_document(
-    active_project: dict[str, Any],
-) -> dict[str, Any]:
-    project_id = str(
-        active_project["project_id"]
-    ).strip()
-
-    application = str(
-        active_project.get(
-            "application",
-            "",
-        )
-    ).strip()
-
-    target = str(
-        active_project.get(
-            "target",
-            "",
-        )
-    ).strip()
-
-    environment = str(
-        active_project.get(
-            "environment",
-            "",
-        )
-    ).strip()
-
-    assessment_type = str(
-        active_project.get(
-            "assessment_type",
-            "",
-        )
-    ).strip()
-
+def build_initial_document(active_project: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
-        "project_id": project_id,
+        "project_id": str(active_project["project_id"]).strip(),
         "tool": {
             "name": "BrebesKab-CSIRT-Tools",
             "script": "summary.py",
@@ -471,27 +318,24 @@ def build_initial_document(
             "status": "initialized",
         },
         "target": {
-            "application": application,
-            "target": target,
-            "environment": environment,
-            "assessment_type": assessment_type,
+            "application": str(active_project.get("application", "")).strip(),
+            "target": str(active_project.get("target", "")).strip(),
+            "environment": str(active_project.get("environment", "")).strip(),
+            "assessment_type": str(active_project.get("assessment_type", "")).strip(),
         },
         "methodology": {
             "description": (
                 "Aggregation-only summary of Authentication "
                 "checklists 06-001 through 06-007."
             ),
-            "active_project_source": (
-                ".runtime/active-project.yaml"
-            ),
+            "active_project_source": ".runtime/active-project.yaml",
             "source_artifacts_authoritative": True,
             "network_requests": False,
             "active_probing": False,
             "automatic_finding": False,
             "finding_inference": False,
             "cve_correlation": (
-                "Source-artifact aggregation only; "
-                "version match != vulnerability."
+                "Source-artifact aggregation only; version match != vulnerability."
             ),
             "raw_evidence_modified": False,
             "report_redaction_separate": True,
@@ -519,7 +363,6 @@ def build_initial_document(
         },
         "source_status": {
             "active_project": "completed",
-            "checklists": {},
         },
         "authentication": {
             "checklists": [],
@@ -549,9 +392,7 @@ def build_initial_document(
             "finding": False,
             "requires_review": False,
             "automatic_finding": False,
-            "reason": (
-                "Summary belum digenerate dari source artifacts."
-            ),
+            "reason": "Summary belum digenerate dari source artifacts.",
         },
         "evidence": {
             "raw_evidence_modified": False,
@@ -559,55 +400,20 @@ def build_initial_document(
         },
         "errors": [],
         "notes": [
-            (
-                "Summary hanya melakukan aggregation; "
-                "tidak melakukan network request atau active probe."
-            ),
-            (
-                "Source checklist artifacts tetap authoritative "
-                "untuk assessment masing-masing checklist."
-            ),
-            (
-                "Finding tidak dibuat atau diinferensikan oleh summary."
-            ),
-            (
-                "requires_review bukan otomatis vulnerability."
-            ),
-            (
-                "CVE/version correlation hanya secondary metadata."
-            ),
-            (
-                "06-005 Password Policy berstatus skipped "
-                "sesuai assessment plan."
-            ),
-            (
-                "06-006 Password Recovery berstatus skipped "
-                "sesuai assessment plan."
-            ),
-            (
-                "06-007 MFA berstatus skipped/not_applicable "
-                "karena aplikasi tidak memiliki MFA."
-            ),
-            (
-                "Counts skipped dan not_applicable bersifat mutually exclusive; "
-                "not_applicable tidak dihitung sebagai skipped."
-            ),
-            (
-                "Raw evidence tidak diubah; report redaction "
-                "dilakukan pada report-generation layer."
-            ),
+            "Summary hanya melakukan aggregation; tidak melakukan network request atau active probe.",
+            "Source checklist artifacts tetap authoritative untuk assessment masing-masing checklist.",
+            "Finding tidak dibuat atau diinferensikan oleh summary.",
+            "requires_review bukan otomatis vulnerability.",
+            "CVE/version correlation hanya secondary metadata.",
+            "06-005 Password Policy berstatus skipped sesuai assessment plan.",
+            "06-006 Password Recovery berstatus skipped sesuai assessment plan.",
+            "06-007 MFA berstatus skipped/not_applicable karena aplikasi tidak memiliki MFA.",
+            "Counts skipped dan not_applicable bersifat mutually exclusive; not_applicable tidak dihitung sebagai skipped.",
+            "Raw evidence tidak diubah; report redaction dilakukan pada report-generation layer.",
         ],
         "generated_at": now_iso(),
         "updated_at": now_iso(),
     }
-
-
-MISSING_STATUS_OPTIONS = {
-    "1": "deferred",
-    "2": "skipped",
-    "3": "not_applicable",
-    "4": "pending",
-}
 
 
 def existing_missing_decision(
@@ -630,7 +436,6 @@ def existing_missing_decision(
 
         status = str(record.get("status", "")).strip().lower()
         reason = str(record.get("reason", "")).strip()
-
         if status in MISSING_STATUS_OPTIONS.values() and reason:
             return status, reason
 
@@ -658,10 +463,7 @@ def prompt_missing_checklist(
     print()
 
     if previous_status and previous_reason:
-        print(
-            f"[INFO] Keputusan sebelumnya: "
-            f"{previous_status} - {previous_reason}"
-        )
+        print(f"[INFO] Keputusan sebelumnya: {previous_status} - {previous_reason}")
         print(
             "[INFO] Tekan Enter pada pilihan dan alasan untuk "
             "mempertahankan keputusan sebelumnya."
@@ -669,7 +471,6 @@ def prompt_missing_checklist(
 
     while True:
         raw_choice = input("Status [1-4]: ").strip()
-
         if not raw_choice and previous_status:
             status = previous_status
             break
@@ -681,16 +482,14 @@ def prompt_missing_checklist(
         print("[WARN] Pilihan tidak valid. Masukkan 1, 2, 3, atau 4.")
 
     while True:
-        if previous_reason:
-            reason = input(
-                "Alasan (Enter = pertahankan alasan sebelumnya): "
-            ).strip()
-        else:
-            reason = input("Alasan: ").strip()
-
+        prompt_text = (
+            "Alasan (Enter = pertahankan alasan sebelumnya): "
+            if previous_reason
+            else "Alasan: "
+        )
+        reason = input(prompt_text).strip()
         if not reason and previous_reason:
             reason = previous_reason
-
         if reason:
             break
 
@@ -710,11 +509,7 @@ def collect_missing_decisions(
     project_path: Path,
 ) -> dict[str, dict[str, str]]:
     """
-    Collect explicit operator decisions for checklist artifacts that do not
-    exist.
-
-    The artifact remains `missing`; the operator-selected status and reason
-    explain why the checklist was not completed.
+    Collect explicit operator decisions for checklist artifacts that do not exist.
     """
     decisions: dict[str, dict[str, str]] = {}
 
@@ -724,23 +519,14 @@ def collect_missing_decisions(
             continue
 
         relative_path = path.relative_to(repo_root()).as_posix()
-
-        previous_status, previous_reason = existing_missing_decision(
-            data,
-            item["id"],
-        )
-
+        previous_status, previous_reason = existing_missing_decision(data, item["id"])
         status, reason = prompt_missing_checklist(
             item,
             relative_path,
             previous_status,
             previous_reason,
         )
-
-        decisions[item["id"]] = {
-            "status": status,
-            "reason": reason,
-        }
+        decisions[item["id"]] = {"status": status, "reason": reason}
 
     return decisions
 
@@ -751,99 +537,41 @@ def aggregate(
     project_path: Path,
     missing_decisions: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    project_id = str(
-        active_project["project_id"]
-    ).strip()
-
-    expected_application = str(
-        active_project.get(
-            "application",
-            "",
-        )
-    ).strip()
-
-    expected_target = str(
-        active_project.get(
-            "target",
-            "",
-        )
-    ).strip()
-
-    expected_environment = str(
-        active_project.get(
-            "environment",
-            "",
-        )
-    ).strip()
-
-    expected_assessment_type = str(
-        active_project.get(
-            "assessment_type",
-            "",
-        )
-    ).strip()
-
-    data["project_id"] = project_id
-
+    data["project_id"] = str(active_project["project_id"]).strip()
     data["target"] = {
-        "application": expected_application,
-        "target": expected_target,
-        "environment": expected_environment,
-        "assessment_type": expected_assessment_type,
+        "application": str(active_project.get("application", "")).strip(),
+        "target": str(active_project.get("target", "")).strip(),
+        "environment": str(active_project.get("environment", "")).strip(),
+        "assessment_type": str(active_project.get("assessment_type", "")).strip(),
     }
 
-    source_status: dict[str, str] = {
-        "active_project": "completed",
-        "checklists": {},
-    }
-
+    source_status: dict[str, str] = {"active_project": "completed"}
     checklist_records: list[dict[str, Any]] = []
     source_artifacts: list[str] = []
 
-    counts = Counter()
+    counts: Counter[str] = Counter()
     finding_count = 0
     review_count = 0
-
     cve_ids: set[str] = set()
     cve_candidate_count = 0
-
     errors: list[str] = []
 
     for item in CHECKLISTS:
-        path = checklist_file(
-            project_path,
-            item,
-        )
-
-        relative_path = path.relative_to(
-            repo_root()
-        ).as_posix()
-
+        path = checklist_file(project_path, item)
+        relative_path = path.relative_to(repo_root()).as_posix()
         expected = item["expected_state"]
 
         if not path.exists():
-            source_status[item["id"]] = "missing"
             counts["missing"] += 1
-
             decision = (missing_decisions or {}).get(item["id"], {})
-            selected_status = str(
-                decision.get("status", "")
-            ).strip().lower()
-            reason = str(
-                decision.get("reason", "")
-            ).strip()
+            selected_status = str(decision.get("status", "")).strip().lower()
+            reason = str(decision.get("reason", "")).strip()
 
-            if selected_status not in {
-                "deferred",
-                "skipped",
-                "not_applicable",
-                "pending",
-            }:
+            if selected_status not in {"deferred", "skipped", "not_applicable", "pending"}:
                 raise ValueError(
                     f"{item['id']} membutuhkan keputusan status "
                     "karena source artifact tidak ditemukan."
                 )
-
             if not reason:
                 raise ValueError(
                     f"{item['id']} membutuhkan alasan karena "
@@ -895,14 +623,9 @@ def aggregate(
                 f"{item['id']} source artifact gagal dibaca: "
                 f"{relative_path}: {type(exc).__name__}: {exc}"
             )
-
             errors.append(message)
-            source_status[
-                item["id"]
-            ] = "error"
-
+            source_status[item["id"]] = "error"
             counts["incomplete"] += 1
-
             checklist_records.append(
                 {
                     "id": item["id"],
@@ -919,22 +642,13 @@ def aggregate(
                     "note": message,
                 }
             )
-
             continue
 
         if not isinstance(source, dict):
-            message = (
-                f"{item['id']} source artifact bukan mapping YAML: "
-                f"{relative_path}"
-            )
-
+            message = f"{item['id']} source artifact bukan mapping YAML: {relative_path}"
             errors.append(message)
-            source_status[
-                item["id"]
-            ] = "invalid"
-
+            source_status[item["id"]] = "invalid"
             counts["incomplete"] += 1
-
             checklist_records.append(
                 {
                     "id": item["id"],
@@ -951,54 +665,35 @@ def aggregate(
                     "note": message,
                 }
             )
-
             continue
 
         actual_status = normalize_status(source)
-
         if actual_status == "completed":
-            source_status[
-                item["id"]
-            ] = "completed"
+            source_status[item["id"]] = "completed"
             counts["completed"] += 1
-        elif actual_status in {
-            "deferred",
-            "skipped",
-            "not_applicable",
-            "not-applicable",
-        }:
-            source_status[
-                item["id"]
-            ] = actual_status
-
+        elif actual_status in {"deferred", "skipped", "not_applicable", "not-applicable"}:
+            source_status[item["id"]] = actual_status
             if actual_status == "deferred":
                 counts["deferred"] += 1
             elif actual_status == "skipped":
                 counts["skipped"] += 1
-            elif actual_status in {"not_applicable", "not-applicable"}:
+            else:
                 counts["not_applicable"] += 1
         else:
-            source_status[
-                item["id"]
-            ] = actual_status or "unknown"
+            source_status[item["id"]] = actual_status or "unknown"
             counts["incomplete"] += 1
 
         finding = source_finding(source)
         requires_review = source_requires_review(source)
-
         if finding:
             finding_count += 1
-
         if requires_review:
             review_count += 1
 
         candidates = source_cve_candidates(source)
         cve_candidate_count += len(candidates)
-
         source_cves = extract_cve_ids(source)
         cve_ids.update(source_cves)
-
-        identity = extract_source_identity(source)
 
         checklist_records.append(
             {
@@ -1013,21 +708,13 @@ def aggregate(
                 "requires_review": requires_review,
                 "cve_candidate_count": len(candidates),
                 "cves": source_cves,
-                "source_identity": identity,
+                "source_identity": extract_source_identity(source),
             }
         )
+        source_artifacts.append(relative_path)
 
-        source_artifacts.append(
-            relative_path
-        )
-
-    # Fixed assessment semantics:
-    # source findings are aggregated, not inferred.
     overall_finding = finding_count > 0
-    overall_review = review_count > 0
-
-    if errors:
-        overall_review = True
+    overall_review = review_count > 0 or bool(errors)
 
     if counts["completed"] == len(CHECKLISTS):
         overall_result = "pass"
@@ -1036,13 +723,8 @@ def aggregate(
     else:
         overall_result = "completed_with_deferred_or_skipped"
 
-    authentication = data.setdefault(
-        "authentication",
-        {},
-    )
-
+    authentication = data.setdefault("authentication", {})
     authentication["checklists"] = checklist_records
-
     authentication["counts"] = {
         "total": len(CHECKLISTS),
         "completed": counts["completed"],
@@ -1052,22 +734,20 @@ def aggregate(
         "missing": counts["missing"],
         "incomplete": counts["incomplete"],
     }
-
     authentication["assessment"] = {
         "finding_count": finding_count,
         "review_count": review_count,
         "finding": overall_finding,
         "requires_review": overall_review,
     }
-
     authentication["cve_correlation"] = {
         "candidate_count": cve_candidate_count,
         "unique_cve_count": len(cve_ids),
         "cves": sorted(cve_ids),
     }
 
+    data["tool"]["version"] = VERSION
     data["source_status"] = source_status
-
     data["assessment"] = {
         "result": overall_result,
         "finding": overall_finding,
@@ -1078,21 +758,13 @@ def aggregate(
             "No new finding was inferred by summary."
         ),
     }
-
     data["evidence"] = {
         "raw_evidence_modified": False,
-        "source_artifacts": sorted(
-            source_artifacts
-        ),
+        "source_artifacts": sorted(source_artifacts),
     }
-
     data["errors"] = errors
     data["checklist"]["status"] = "completed"
-
-    data["generated_at"] = data.get(
-        "generated_at",
-        now_iso(),
-    )
+    data["generated_at"] = data.get("generated_at", now_iso())
     data["updated_at"] = now_iso()
 
     return data
@@ -1105,92 +777,41 @@ def validate_document(
     errors: list[str] = []
 
     if data.get("schema_version") != SCHEMA_VERSION:
-        errors.append(
-            "schema_version harus 1.0."
-        )
+        errors.append("schema_version harus 1.0.")
 
-    if data.get("project_id") != active_project.get(
-        "project_id"
-    ):
-        errors.append(
-            "project_id tidak sesuai active project."
-        )
+    if data.get("project_id") != active_project.get("project_id"):
+        errors.append("project_id tidak sesuai active project.")
 
-    checklist = data.get(
-        "checklist",
-        {},
-    )
-
+    checklist = data.get("checklist", {})
     if not isinstance(checklist, dict):
-        errors.append(
-            "checklist harus berupa mapping."
-        )
+        errors.append("checklist harus berupa mapping.")
     else:
         if checklist.get("id") != CHECKLIST_ID:
-            errors.append(
-                f"checklist.id harus {CHECKLIST_ID}."
-            )
-
+            errors.append(f"checklist.id harus {CHECKLIST_ID}.")
         if checklist.get("name") != CHECKLIST_NAME:
-            errors.append(
-                "checklist.name tidak sesuai."
-            )
-
+            errors.append("checklist.name tidak sesuai.")
         if checklist.get("phase") != PHASE:
-            errors.append(
-                "checklist.phase tidak sesuai."
-            )
+            errors.append("checklist.phase tidak sesuai.")
 
-    target = data.get(
-        "target",
-        {},
-    )
-
+    target = data.get("target", {})
     if not isinstance(target, dict):
-        errors.append(
-            "target harus berupa mapping."
-        )
+        errors.append("target harus berupa mapping.")
     else:
-        expected_type = str(
-            active_project.get(
-                "assessment_type",
-                "",
-            )
-        ).strip()
-
-        actual_type = str(
-            target.get(
-                "assessment_type",
-                "",
-            )
-        ).strip()
-
+        expected_type = str(active_project.get("assessment_type", "")).strip()
+        actual_type = str(target.get("assessment_type", "")).strip()
         if expected_type and actual_type != expected_type:
             errors.append(
-                "assessment_type tidak sesuai active project: "
-                f"{actual_type!r} != {expected_type!r}"
+                f"assessment_type tidak sesuai active project: {actual_type!r} != {expected_type!r}"
             )
 
-    authentication = data.get(
-        "authentication",
-        {},
-    )
-
+    authentication = data.get("authentication", {})
     if not isinstance(authentication, dict):
-        errors.append(
-            "authentication harus berupa mapping."
-        )
+        errors.append("authentication harus berupa mapping.")
         return errors
 
-    records = authentication.get(
-        "checklists",
-        [],
-    )
-
+    records = authentication.get("checklists", [])
     if not isinstance(records, list):
-        errors.append(
-            "authentication.checklists harus berupa list."
-        )
+        errors.append("authentication.checklists harus berupa list.")
         return errors
 
     record_ids = {
@@ -1198,79 +819,56 @@ def validate_document(
         for record in records
         if isinstance(record, dict)
     }
-
-    expected_ids = {
-        item["id"]
-        for item in CHECKLISTS
-    }
-
-    missing_ids = expected_ids - record_ids
-
+    missing_ids = {item["id"] for item in CHECKLISTS} - record_ids
     if missing_ids:
-        errors.append(
-            "Checklist records missing: "
-            + ", ".join(sorted(missing_ids))
-        )
+        errors.append("Checklist records missing: " + ", ".join(sorted(missing_ids)))
 
-    counts = authentication.get(
-        "counts",
-        {},
-    )
-
+    counts = authentication.get("counts", {})
     if not isinstance(counts, dict):
-        errors.append(
-            "authentication.counts harus berupa mapping."
-        )
-    else:
-        total = counts.get("total")
+        errors.append("authentication.counts harus berupa mapping.")
+    elif counts.get("total") != len(CHECKLISTS):
+        errors.append("authentication.counts.total tidak sesuai.")
 
-        if total != len(CHECKLISTS):
-            errors.append(
-                "authentication.counts.total tidak sesuai."
-            )
-
-    assessment = data.get(
-        "assessment",
-        {},
-    )
-
+    assessment = data.get("assessment", {})
     if not isinstance(assessment, dict):
-        errors.append(
-            "assessment harus berupa mapping."
-        )
+        errors.append("assessment harus berupa mapping.")
     else:
         if "finding" not in assessment:
-            errors.append(
-                "assessment.finding tidak tersedia."
-            )
-
+            errors.append("assessment.finding tidak tersedia.")
         if "requires_review" not in assessment:
-            errors.append(
-                "assessment.requires_review tidak tersedia."
-            )
-
+            errors.append("assessment.requires_review tidak tersedia.")
         if assessment.get("automatic_finding") is not False:
-            errors.append(
-                "assessment.automatic_finding harus false."
-            )
+            errors.append("assessment.automatic_finding harus false.")
 
-    evidence = data.get(
-        "evidence",
-        {},
-    )
-
+    evidence = data.get("evidence", {})
     if not isinstance(evidence, dict):
-        errors.append(
-            "evidence harus berupa mapping."
-        )
-    elif evidence.get(
-        "raw_evidence_modified"
-    ) is not False:
-        errors.append(
-            "evidence.raw_evidence_modified harus false."
-        )
+        errors.append("evidence harus berupa mapping.")
+    elif evidence.get("raw_evidence_modified") is not False:
+        errors.append("evidence.raw_evidence_modified harus false.")
 
     return errors
+
+
+def print_summary_metrics(data: dict[str, Any], project_id: str, prefix: str = "[INFO]") -> None:
+    authentication = data["authentication"]
+    counts = authentication["counts"]
+    assessment = authentication["assessment"]
+
+    print(f"[PASS] Project        : {project_id}")
+    print(f"[PASS] Checklists     : {counts['completed']}/{counts['total']} completed")
+    print(f"{prefix} Deferred       : {counts['deferred']}")
+    print(f"{prefix} Skipped        : {counts['skipped']}")
+    print(f"{prefix} Not Applicable : {counts['not_applicable']}")
+    print(f"{prefix} Findings       : {assessment['finding_count']}")
+    print(f"{prefix} Review         : {assessment['review_count']}")
+    if prefix == "[INFO]":
+        print(f"{prefix} Unique CVEs    : {authentication['cve_correlation']['unique_cve_count']}")
+    print(f"{prefix} Assessment     : {data['assessment']['result']}")
+    print(f"{prefix} Finding        : {data['assessment']['finding']}")
+    print(f"{prefix} Review req.    : {data['assessment']['requires_review']}")
+    if prefix == "[INFO]":
+        print(f"{prefix} Missing        : {counts['missing']}")
+        print(f"{prefix} Incomplete     : {counts['incomplete']}")
 
 
 def cmd_init() -> int:
@@ -1278,126 +876,41 @@ def cmd_init() -> int:
     path = summary_file()
 
     if path.exists():
-        print(
-            "[INFO] Authentication Summary sudah ada:"
-        )
+        print("[INFO] Authentication Summary sudah ada:")
         print(path)
         return 0
 
-    data = build_initial_document(
-        active_project
-    )
-
+    data = build_initial_document(active_project)
     save_yaml(path, data)
-
-    print(
-        "[PASS] Authentication Summary "
-        "berhasil diinisialisasi:"
-    )
+    print("[PASS] Authentication Summary berhasil diinisialisasi:")
     print(path)
-
     return 0
 
 
 def cmd_generate() -> int:
     active_project = load_active_project()
-    project_path = active_project_path(
-        active_project
-    )
+    project_path = active_project_path(active_project)
     path = summary_file()
 
     if not project_path.exists():
-        raise FileNotFoundError(
-            f"Project path tidak ditemukan: {project_path}"
-        )
+        raise FileNotFoundError(f"Project path tidak ditemukan: {project_path}")
 
     if path.exists():
         data = load_yaml(path)
-
         if not isinstance(data, dict):
-            raise ValueError(
-                "summary.yaml bukan mapping YAML yang valid."
-            )
+            raise ValueError("summary.yaml bukan mapping YAML yang valid.")
     else:
-        data = build_initial_document(
-            active_project
-        )
+        data = build_initial_document(active_project)
 
-    missing_decisions = collect_missing_decisions(
-        data,
-        project_path,
-    )
-
-    data = aggregate(
-        data,
-        active_project,
-        project_path,
-        missing_decisions,
-    )
-
+    missing_decisions = collect_missing_decisions(data, project_path)
+    data = aggregate(data, active_project, project_path, missing_decisions)
     save_yaml(path, data)
 
-    authentication = data["authentication"]
-    counts = authentication["counts"]
-    assessment = authentication["assessment"]
-
-    print(
-        "[PASS] Authentication Summary "
-        "berhasil digenerate."
-    )
-    print(
-        f"[PASS] Project      : "
-        f"{active_project['project_id']}"
-    )
-    print(
-        "[PASS] Checklists   : "
-        f"{counts['completed']}/{counts['total']} completed"
-    )
-    print(
-        "[INFO] Deferred     : "
-        f"{counts['deferred']}"
-    )
-    print(
-        "[INFO] Skipped/N/A  : "
-        f"{counts['skipped']}"
-    )
-    print(
-        "[INFO] Findings     : "
-        f"{assessment['finding_count']}"
-    )
-    print(
-        "[INFO] Review       : "
-        f"{assessment['review_count']}"
-    )
-    print(
-        "[INFO] Unique CVEs  : "
-        f"{authentication['cve_correlation']['unique_cve_count']}"
-    )
-    print(
-        f"[INFO] Assessment   : "
-        f"{data['assessment']['result']}"
-    )
-    print(
-        f"[INFO] Finding      : "
-        f"{data['assessment']['finding']}"
-    )
-    print(
-        f"[INFO] Review req.  : "
-        f"{data['assessment']['requires_review']}"
-    )
-    print(
-        "[INFO] Missing      : "
-        f"{counts['missing']}"
-    )
-    print(
-        "[INFO] Incomplete   : "
-        f"{counts['incomplete']}"
-    )
+    print("[PASS] Authentication Summary berhasil digenerate.")
+    print_summary_metrics(data, active_project["project_id"], prefix="[INFO]")
 
     if data.get("errors"):
-        print(
-            "[WARN] Terdapat error pada source artifact."
-        )
+        print("[WARN] Terdapat error pada source artifact.")
         for error in data["errors"]:
             print(f"       - {error}")
 
@@ -1406,19 +919,13 @@ def cmd_generate() -> int:
 
 def cmd_show() -> int:
     path = summary_file()
-
     if not path.exists():
-        print(
-            "[INFO] Authentication Summary belum ada."
-        )
+        print("[INFO] Authentication Summary belum ada.")
         return 0
 
     data = load_yaml(path)
-
     if not isinstance(data, dict):
-        raise ValueError(
-            "summary.yaml bukan mapping YAML yang valid."
-        )
+        raise ValueError("summary.yaml bukan mapping YAML yang valid.")
 
     print(
         yaml.safe_dump(
@@ -1428,7 +935,6 @@ def cmd_show() -> int:
             default_flow_style=False,
         ).rstrip()
     )
-
     return 0
 
 
@@ -1437,157 +943,62 @@ def cmd_verify() -> int:
     path = summary_file()
 
     if not path.exists():
-        print(
-            "[ERROR] Authentication Summary "
-            "belum ada. Jalankan init/generate."
-        )
+        print("[ERROR] Authentication Summary belum ada. Jalankan init/generate.")
         return 1
 
     data = load_yaml(path)
-
     if not isinstance(data, dict):
-        print(
-            "[ERROR] summary.yaml bukan mapping YAML."
-        )
+        print("[ERROR] summary.yaml bukan mapping YAML.")
         return 1
 
-    errors = validate_document(
-        data,
-        active_project,
-    )
-
+    errors = validate_document(data, active_project)
     if errors:
-        print(
-            "[FAIL] Authentication Summary "
-            "gagal validasi."
-        )
-
+        print("[FAIL] Authentication Summary gagal validasi.")
         for error in errors:
             print(f"[FAIL] {error}")
-
         return 1
 
     data["checklist"]["status"] = "completed"
     data["verified_at"] = now_iso()
     data["updated_at"] = now_iso()
-
     save_yaml(path, data)
 
-    authentication = data["authentication"]
-    counts = authentication["counts"]
-    assessment = authentication["assessment"]
-
-    print(
-        "[PASS] Authentication Summary "
-        "memenuhi validasi."
-    )
-    print(
-        "[PASS] Status       : completed"
-    )
-    print(
-        f"[PASS] Project      : "
-        f"{active_project['project_id']}"
-    )
-    print(
-        "[PASS] Checklists   : "
-        f"{counts['completed']}/{counts['total']} completed"
-    )
-    print(
-        "[PASS] Deferred     : "
-        f"{counts['deferred']}"
-    )
-    print(
-        "[PASS] Skipped/N/A  : "
-        f"{counts['skipped']}"
-    )
-    print(
-        "[PASS] Findings     : "
-        f"{assessment['finding_count']}"
-    )
-    print(
-        "[PASS] Review       : "
-        f"{assessment['review_count']}"
-    )
-    print(
-        "[PASS] Assessment   : "
-        f"{data['assessment']['result']}"
-    )
-    print(
-        "[PASS] Finding      : "
-        f"{data['assessment']['finding']}"
-    )
-    print(
-        "[PASS] Review req.  : "
-        f"{data['assessment']['requires_review']}"
-    )
-
+    print("[PASS] Authentication Summary memenuhi validasi.")
+    print("[PASS] Status         : completed")
+    print_summary_metrics(data, active_project["project_id"], prefix="[PASS]")
     return 0
 
 
 def cmd_status() -> int:
+    active_project = load_active_project()
     path = summary_file()
 
     if not path.exists():
-        active_project = load_active_project()
-
-        print(
-            f"Project ID : "
-            f"{active_project['project_id']}"
-        )
-        print(
-            "Status     : not-initialized"
-        )
+        print(f"Project ID : {active_project['project_id']}")
+        print("Status     : not-initialized")
         return 0
 
     data = load_yaml(path)
-
     status = "unknown"
-
     if isinstance(data, dict):
-        checklist = data.get(
-            "checklist",
-            {},
-        )
-
+        checklist = data.get("checklist", {})
         if isinstance(checklist, dict):
-            status = str(
-                checklist.get(
-                    "status",
-                    "unknown",
-                )
-            ).strip().lower()
+            status = str(checklist.get("status", "unknown")).strip().lower()
 
-    print(
-        f"Project ID : "
-        f"{load_active_project()['project_id']}"
-    )
-    print(
-        f"Status     : {status}"
-    )
-
+    print(f"Project ID : {active_project['project_id']}")
+    print(f"Status     : {status}")
     return 0
 
 
 def cmd_remove() -> int:
     path = summary_file()
-
     if not path.exists():
-        print(
-            "[INFO] Authentication Summary "
-            "belum ada."
-        )
+        print("[INFO] Authentication Summary belum ada.")
         return 0
 
     path.unlink()
-
-    print(
-        "[PASS] Authentication Summary "
-        "berhasil dihapus."
-    )
-    print(
-        f"FILE   : {path}"
-    )
-
+    print("[PASS] Authentication Summary berhasil dihapus.")
+    print(f"FILE   : {path}")
     return 0
 
 
@@ -1642,86 +1053,43 @@ Boundary:
 
 
 def main() -> int:
-    command = (
-        sys.argv[1].strip().lower()
-        if len(sys.argv) > 1
-        else "help"
-    )
+    command = sys.argv[1].strip().lower() if len(sys.argv) > 1 else "help"
 
     if command == "version":
-        print(
-            f"BrebesKab-CSIRT-Tools "
-            f"authentication summary.py v{VERSION}"
-        )
-        print(
-            f"Phase    : {PHASE}"
-        )
-        print(
-            f"Item     : {CHECKLIST_ID} {CHECKLIST_NAME}"
-        )
-        print(
-            "Schema   : 1.0"
-        )
-        print(
-            "Sources  : 06-001 through 06-007"
-        )
-        print(
-            "Boundary : aggregation only; no active probing"
-        )
-        print(
-            "Missing  : explicit status + reason required"
-        )
+        print(f"BrebesKab-CSIRT-Tools authentication summary.py v{VERSION}")
+        print(f"Phase    : {PHASE}")
+        print(f"Item     : {CHECKLIST_ID} {CHECKLIST_NAME}")
+        print(f"Schema   : {SCHEMA_VERSION}")
+        print("Sources  : 06-001 through 06-007")
+        print("Boundary : aggregation only; no active probing")
+        print("Missing  : explicit status + reason required")
         return 0
 
     try:
         if command == "init":
             return cmd_init()
-
         if command == "generate":
             return cmd_generate()
-
         if command == "show":
             return cmd_show()
-
         if command == "verify":
             return cmd_verify()
-
         if command == "status":
             return cmd_status()
-
         if command == "remove":
             return cmd_remove()
-
-        if command in {
-            "help",
-            "-h",
-            "--help",
-        }:
+        if command in {"help", "-h", "--help"}:
             print_help()
             return 0
 
-        print(
-            f"[ERROR] Command tidak dikenal: {command}"
-        )
+        print(f"[ERROR] Command tidak dikenal: {command}")
         print_help()
         return 2
-
-    except (
-        FileNotFoundError,
-        RuntimeError,
-        ValueError,
-        yaml.YAMLError,
-    ) as exc:
-        print(
-            f"[ERROR] {exc}"
-        )
+    except (FileNotFoundError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        print(f"[ERROR] {exc}")
         return 1
-
     except Exception as exc:
-        print(
-            "[ERROR] Unexpected failure: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        print(f"[ERROR] Unexpected failure: {type(exc).__name__}: {exc}")
         return 1
 
 
