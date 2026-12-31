@@ -2,7 +2,7 @@
 """
 BrebesKab-CSIRT-Tools - Authentication Logout / Session Invalidation
 
-Checklist: 7-004 Logout / Session Invalidation
+Checklist: 06-004 Logout / Session Invalidation
 Schema: 1.0
 
 Purpose:
@@ -10,7 +10,7 @@ Purpose:
     logout and that the old authenticated session cannot be reused afterward.
 
 Security model:
-    - Uses only an explicitly authorized SUCCESS session from 7-003.
+    - Uses only an explicitly authorized SUCCESS session from 06-003.
     - Decrypts the session value only in memory using the canonical project secrets API.
     - Never stores or prints plaintext session values.
     - Performs one bounded authenticated request, one logout request, and one
@@ -63,10 +63,10 @@ except ImportError:
 
 SCRIPT_VERSION = "1.0.4"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-004"
+CHECKLIST_ID = "06-004"
 CHECKLIST_NAME = "Logout / Session Invalidation"
-PHASE_NAME = "07 Authentication"
-PHASE_DIR = "07-authentication"
+PHASE_NAME = "06 Authentication"
+PHASE_DIR = "06-authentication"
 LOGOUT_DIR = "logout"
 LOGOUT_FILE = "logout.yaml"
 EVIDENCE_DIR = "evidence"
@@ -264,7 +264,7 @@ def empty_artifact() -> dict[str, Any]:
         "methodology": {
             "description": (
                 "Controlled logout and session-invalidation assessment using "
-                "an explicitly authorized SUCCESS session from 7-003."
+                "an explicitly authorized SUCCESS session from 06-003."
             ),
             "authorized_test_session_only": True,
             "session_secret_encryption": "project Fernet key via scripts/secrets.py",
@@ -285,10 +285,10 @@ def empty_artifact() -> dict[str, Any]:
             },
         },
         "baseline": {
-            "session_source": "07-authentication/session/session.yaml",
+            "session_source": f"{PHASE_DIR}/session/session.yaml",
             "scope_source": "01-preparation/scope/scope.yaml",
             "encryption_key_source": ".runtime/secrets/<PROJECT-ID>/encryption.key",
-            "authentication_source_checklist": "7-003 Session Management",
+            "authentication_source_checklist": "06-003 Session Management",
         },
         "toolchain": {
             "mandatory": [
@@ -359,7 +359,7 @@ def empty_artifact() -> dict[str, Any]:
             "note": "Logout assessment belum dijalankan.",
         },
         "evidence": {
-            "logout_probes": "07-authentication/logout/evidence/logout-probes.json",
+            "logout_probes": f"{PHASE_DIR}/{LOGOUT_DIR}/{EVIDENCE_DIR}/{EVIDENCE_FILE}",
         },
         "errors": [],
         "notes": [
@@ -503,7 +503,7 @@ def ensure_project_match(data: dict[str, Any]) -> ProjectContext:
 def load_session_artifact() -> dict[str, Any]:
     path = project_root() / PHASE_DIR / "session" / "session.yaml"
     if not path.exists():
-        raise LogoutError(f"Session artifact 7-003 tidak ditemukan: {path}")
+        raise LogoutError(f"Session artifact 06-003 tidak ditemukan: {path}")
     raw = load_yaml(path)
     if raw.get("project_id") != active_context().project_id:
         raise LogoutError("project_id pada session.yaml tidak sesuai active project.")
@@ -533,7 +533,7 @@ def validate_session_record(record: dict[str, Any]) -> None:
             f"Session {sid} harus memiliki authentication.outcome=SUCCESS."
         )
     if str(auth.get("type", "cookie")).lower() != "cookie":
-        raise LogoutError("logout.py v1.0.0 saat ini hanya mendukung session type cookie.")
+        raise LogoutError(f"logout.py v{SCRIPT_VERSION} saat ini hanya mendukung session type cookie.")
     if not auth.get("name") or not auth.get("value_encrypted"):
         raise LogoutError("Session tidak memiliki encrypted cookie value yang lengkap.")
     target = record.get("target") or {}
@@ -584,7 +584,7 @@ def build_session(record: dict[str, Any]) -> requests.Session:
     auth = record["authentication"]
     value = decrypt_session_value(str(auth["value_encrypted"]))
     s = requests.Session()
-    s.headers.update({"User-Agent": "BrebesKab-CSIRT-Tools/7-004"})
+    s.headers.update({"User-Agent": f"BrebesKab-CSIRT-Tools/{CHECKLIST_ID}"})
     hostname = str((record.get("target") or {}).get("hostname") or "")
     s.cookies.set(
         str(auth["name"]),
@@ -975,20 +975,24 @@ def cmd_version(_: argparse.Namespace) -> int:
 
 
 def cmd_init(_: argparse.Namespace) -> int:
+    context = active_context()
     path = logout_file()
     if path.exists():
-        raise LogoutError(f"Artifact sudah ada: {path}")
+        print(f"[INFO] Artifact sudah ada: {path}")
+        return 0
     data = empty_artifact()
     save_yaml(path, data)
     save_json(evidence_file(), {
         "schema_version": SCHEMA_VERSION,
-        "project_id": active_context().project_id,
+        "project_id": context.project_id,
         "checklist": CHECKLIST_ID,
         "generated_at": utc_now(),
         "logout_probes": [],
         "errors": [],
     })
-    print("[PASS] Logout artifact initialized.")
+    print("[PASS] Logout / Session Invalidation berhasil diinisialisasi.")
+    print(f"PROJECT  : {context.project_id}")
+    print(f"CHECKLIST: {CHECKLIST_ID} {CHECKLIST_NAME}")
     print(f"FILE     : {path}")
     print(f"EVIDENCE : {evidence_file()}")
     return 0
@@ -1006,7 +1010,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     ensure_project_match(data)
     data, migrated = ensure_artifact_metadata(data, persist=True)
     if migrated:
-        print("[INFO] Metadata artifact logout dimigrasikan ke schema metadata v1.0.4 tanpa mengubah evidence/assessment.")
+        print(f"[INFO] Metadata artifact logout dimigrasikan ke schema metadata v{SCRIPT_VERSION} tanpa mengubah evidence/assessment.")
     session_data = load_session_artifact()
     record = find_session(session_data, args.session_id)
     validate_session_record(record)
@@ -1274,14 +1278,35 @@ def cmd_verify(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools - Logout / Session Invalidation"
+    epilog = (
+        "Examples / Typical Workflow:\n"
+        "  python scripts/authentication/logout.py version\n"
+        "  python scripts/authentication/logout.py init\n"
+        "  python scripts/authentication/logout.py run --session-id S-001\n"
+        "  python scripts/authentication/logout.py run --session-id S-001 --url /logout --method POST\n"
+        "  python scripts/authentication/logout.py run --session-id S-001 --protected-url /home\n"
+        "  python scripts/authentication/logout.py show\n"
+        "  python scripts/authentication/logout.py verify\n\n"
+        "Notes:\n"
+        "- Jalankan terlebih dahulu: python scripts/authentication/logout.py init\n"
+        "- Menggunakan authorized SUCCESS session dari 06-003 (session.yaml).\n"
+        "- Plaintext session values tidak pernah disimpan atau ditampilkan.\n"
+        "- Old-session reuse setelah logout diklasifikasikan REVIEW, bukan finding otomatis.\n"
     )
-    sub = parser.add_subparsers(dest="command")
-    sub.add_parser("version")
-    sub.add_parser("init")
-    run = sub.add_parser("run", help="Run one bounded logout/invalidation assessment.")
-    run.add_argument("--session-id", required=True)
+    parser = argparse.ArgumentParser(
+        description=(
+            f"BrebesKab-CSIRT-Tools - {CHECKLIST_NAME} ({CHECKLIST_ID})\n"
+            f"Phase: {PHASE_NAME} ({PHASE_DIR})"
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="logout.py [-h] <command> ...",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="<command>", title="Commands")
+    sub.add_parser("version", help="Tampilkan versi dan metodologi.")
+    sub.add_parser("init", help="Inisialisasi canonical logout.yaml.")
+    run = sub.add_parser("run", help="Jalankan satu bounded logout/invalidation assessment.")
+    run.add_argument("--session-id", required=True, help="Session ID aktif dari 06-003 (contoh: S-001).")
     run.add_argument(
         "--url",
         default="",
@@ -1291,16 +1316,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--method",
         default="GET",
         choices=("GET", "POST", "DELETE"),
-        help="HTTP method untuk explicit --url (default GET).",
+        help="HTTP method untuk explicit --url (default: GET).",
     )
     run.add_argument(
         "--protected-url",
         default="",
         help="Protected URL untuk pre/post logout validation. Default: authentication.post_login_url.",
     )
-    run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
-    sub.add_parser("show")
-    sub.add_parser("verify")
+    run.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"Timeout HTTP request dalam detik (default: {DEFAULT_TIMEOUT}).",
+    )
+    sub.add_parser("show", help="Tampilkan isi logout.yaml.")
+    sub.add_parser("verify", help="Validasi canonical artifact dan policy redaksi.")
     return parser
 
 

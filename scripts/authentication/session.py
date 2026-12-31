@@ -2,44 +2,8 @@
 """
 BrebesKab-CSIRT-Tools - Authentication Session Management
 
-Checklist: 7-003 Session Management
+Checklist: 06-003 Session Management
 Schema: 1.0
-
-Purpose:
-    Securely store and assess an authorized authenticated session.
-
-Security model:
-    - Session secrets are encrypted at rest with the same project Fernet
-      encryption API used by preparation/account.py.
-    - The project encryption key is never created by this script.
-    - Plaintext session values are never written to YAML, JSON evidence,
-      activity logs, or normal stdout.
-    - Explicit --debug-login is an interactive debugging mode only. It may
-      display cookie/session values in the console for the authorized test
-      session, but never persists those debug values to artifacts/evidence.
-    - Only explicitly authorized test accounts/sessions are supported.
-    - No session brute force, hijacking of third-party sessions, CAPTCHA/
-      Turnstile bypass, or mass session testing is performed.
-    - Session replay is limited to an explicitly authorized SUCCESS session
-      and one bounded GET request to an in-scope protected URL.
-
-Typical workflow:
-    python scripts/authentication/session.py version
-    python scripts/authentication/session.py init
-    python scripts/authentication/session.py add --account-id TA-002
-    python scripts/authentication/session.py add --account-id TA-002 --debug-login
-    python scripts/authentication/session.py list
-    python scripts/authentication/session.py show S-001
-    python scripts/authentication/session.py analyze --session-id S-001 --url /dashboard
-    python scripts/authentication/session.py replay --session-id S-006
-    python scripts/authentication/session.py replay --session-id S-006 --url /webapp
-    python scripts/authentication/session.py verify
-
-The "add" command obtains an authorized authenticated session automatically
-when possible. If the login page requires human interaction, a visible
-Playwright browser is used and the human completes the challenge/login.
-Turnstile/CAPTCHA is never bypassed. If no valid username/password is
-available, the artifact remains valid with an explicit not-tested status.
 """
 
 from __future__ import annotations
@@ -47,11 +11,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
-from getpass import getpass
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Optional
@@ -72,14 +35,15 @@ except ImportError:
 
 SCRIPT_VERSION = "1.1.9"
 SCHEMA_VERSION = "1.0"
-CHECKLIST_ID = "7-003"
+CHECKLIST_ID = "06-003"
 CHECKLIST_NAME = "Session Management"
-PHASE_NAME = "07 Authentication"
-PHASE_DIR = "07-authentication"
+PHASE_NAME = "06 Authentication"
+PHASE_DIR = "06-authentication"
 SESSION_DIR = "session"
 SESSION_FILE = "session.yaml"
 EVIDENCE_DIR = "evidence"
 EVIDENCE_FILE = "session-probes.json"
+INIT_HINT = "Jalankan terlebih dahulu: python scripts/authentication/session.py init"
 
 DEFAULT_TIMEOUT = 15
 DEFAULT_MAX_BODY_BYTES = 262144
@@ -87,15 +51,11 @@ BODY_SAMPLE_CHARS = 4000
 
 SESSION_ID_RE = re.compile(r"^S-[0-9]{3,}$", re.IGNORECASE)
 
-# The same API names used by preparation/account.py and preparation/secrets.py.
 try:
     SCRIPTS_DIR = Path(__file__).resolve().parents[1]
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
 
-    # Account credentials are read directly from the canonical
-    # 01-preparation/account/accounts.yaml artifact.  session.py deliberately
-    # does not depend on preparation.account.py for credential retrieval.
     from context import (
         ProjectContext,
         get_active_project_path,
@@ -124,18 +84,14 @@ def active_context() -> ProjectContext:
     try:
         return load_active_context()
     except Exception as exc:
-        raise SessionError(
-            f"Active project context tidak valid: {exc}"
-        ) from exc
+        raise SessionError(f"Active project context tidak valid: {exc}") from exc
 
 
 def project_root() -> Path:
     try:
         return Path(get_active_project_path())
     except Exception as exc:
-        raise SessionError(
-            f"Gagal menentukan active project path: {exc}"
-        ) from exc
+        raise SessionError(f"Gagal menentukan active project path: {exc}") from exc
 
 
 def session_dir() -> Path:
@@ -208,32 +164,10 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(
-                data,
-                handle,
-                ensure_ascii=False,
-                indent=2,
-            )
+            json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
     except OSError as exc:
         raise SessionError(f"Gagal menulis evidence JSON: {path}") from exc
-
-
-def sha256_text(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-
-def redact_secret(value: Any) -> str:
-    if value is None:
-        return "[REDACTED]"
-    return "[REDACTED]"
-
-
-def mask_identifier(value: str) -> str:
-    value = str(value or "")
-    if len(value) <= 4:
-        return "*" * len(value)
-    return value[:2] + "*" * max(1, len(value) - 4) + value[-2:]
 
 
 # ---------------------------------------------------------------------------
@@ -284,20 +218,14 @@ def canonical_empty_artifact(context: ProjectContext) -> dict[str, Any]:
             "redirect_following": False,
             "controlled_session_replay": True,
             "authentication_outcome_engine": True,
-            "authentication_outcomes": [
-                "SUCCESS",
-                "FAILED",
-                "UNCONFIRMED",
-            ],
+            "authentication_outcomes": ["SUCCESS", "FAILED", "UNCONFIRMED"],
             "automatic_finding": False,
             "debug_login_persist_session": False,
         },
         "baseline": {
             "account_source": "01-preparation/account/accounts.yaml",
             "scope_source": "01-preparation/scope/scope.yaml",
-            "encryption_key_source": (
-                ".runtime/secrets/<PROJECT-ID>/encryption.key"
-            ),
+            "encryption_key_source": ".runtime/secrets/<PROJECT-ID>/encryption.key",
         },
         "toolchain": {
             "mandatory": [
@@ -309,18 +237,8 @@ def canonical_empty_artifact(context: ProjectContext) -> dict[str, Any]:
                 "preparation.secrets",
                 "preparation.context",
             ],
-            "optional": [
-                "Playwright",
-                "curl.exe",
-            ],
-            "not_required": [
-                "Nmap",
-                "ffuf",
-                "Gobuster",
-                "Nuclei",
-                "Hydra",
-                "ZAP",
-            ],
+            "optional": ["Playwright", "curl.exe"],
+            "not_required": ["Nmap", "ffuf", "Gobuster", "Nuclei", "Hydra", "ZAP"],
         },
         "probe": {
             "timeout_seconds": DEFAULT_TIMEOUT,
@@ -376,9 +294,7 @@ def canonical_empty_artifact(context: ProjectContext) -> dict[str, Any]:
             "note": "",
         },
         "evidence": {
-            "session_probes": (
-                "07-authentication/session/evidence/session-probes.json"
-            ),
+            "session_probes": f"{PHASE_DIR}/{SESSION_DIR}/{EVIDENCE_DIR}/{EVIDENCE_FILE}",
         },
         "errors": [],
         "notes": [
@@ -402,7 +318,10 @@ def canonical_empty_artifact(context: ProjectContext) -> dict[str, Any]:
 
 
 def load_artifact() -> dict[str, Any]:
-    return load_yaml(session_file(), "session.yaml")
+    path = session_file()
+    if not path.exists():
+        raise SessionError(f"session.yaml tidak ditemukan: {path}. {INIT_HINT}")
+    return load_yaml(path, "session.yaml")
 
 
 def save_artifact(data: dict[str, Any]) -> None:
@@ -444,26 +363,17 @@ def scope_target(scope_data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(in_scope, list) or not in_scope:
         raise SessionError("scope.yaml: scope.in_scope tidak tersedia.")
 
-    # Canonical scope.yaml uses:
-    #   type: domain
-    #   value: <hostname>
-    #   ports: [80, 443]
-    # A dedicated hostname/domain/url/target field is not required.
     for item in in_scope:
         if not isinstance(item, dict):
             continue
 
         scope_type = str(item.get("type", "")).strip().lower()
         value = str(item.get("value", "")).strip()
-
-        # Prefer the canonical domain entry. Keep support for the older
-        # hostname/domain/host/url/target aliases for compatibility.
-        if scope_type == "domain" and value:
+        if scope_type in {"domain", "hostname", "url"} and value:
             return item
 
         for key in ("hostname", "domain", "host", "url", "target"):
-            candidate = str(item.get(key, "")).strip()
-            if candidate:
+            if str(item.get(key, "")).strip():
                 return item
 
     return in_scope[0] if isinstance(in_scope[0], dict) else {}
@@ -479,9 +389,7 @@ def normalize_url(url: str, base: str = "") -> str:
 
     parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise SessionError(
-            f"URL tidak valid atau bukan HTTP/HTTPS: {value}"
-        )
+        raise SessionError(f"URL tidak valid atau bukan HTTP/HTTPS: {value}")
 
     return value
 
@@ -490,16 +398,18 @@ def target_from_context() -> tuple[str, str]:
     data = load_scope_baseline()
     item = scope_target(data)
 
-    hostname = ""
-
-    # Canonical scope.yaml stores the domain/host in `value`.
     scope_type = str(item.get("type", "")).strip().lower()
-    if scope_type == "domain":
-        candidate = str(item.get("value", "")).strip()
-        if candidate:
-            hostname = candidate
+    value = str(item.get("value") or item.get("hostname") or "").strip()
 
-    # Compatibility with older/non-canonical scope entries.
+    hostname = ""
+    url = ""
+
+    if value.startswith(("http://", "https://")):
+        url = value.rstrip("/")
+        hostname = urlparse(url).hostname or value
+    elif scope_type in {"domain", "hostname"} and value:
+        hostname = value
+
     if not hostname:
         for key in ("hostname", "domain", "host"):
             candidate = str(item.get(key, "")).strip()
@@ -507,20 +417,20 @@ def target_from_context() -> tuple[str, str]:
                 hostname = candidate
                 break
 
-    # scope.yaml canonical format stores a domain/host plus authorized ports.
-    # It does not require a dedicated url/target field. Build the base URL from
-    # the authorized HTTP/HTTPS ports when url/target is absent.
-    url = ""
-    for key in ("url", "target"):
-        candidate = str(item.get(key, "")).strip()
-        if candidate:
-            url = candidate
-            break
+    if not url:
+        for key in ("url", "target"):
+            candidate = str(item.get(key, "")).strip()
+            if candidate:
+                url = candidate.rstrip("/")
+                break
 
-    ports = item.get("ports")
-    if not isinstance(ports, list):
-        ports = []
+    if not hostname and url:
+        hostname = urlparse(url).hostname or ""
 
+    if not hostname:
+        raise SessionError("Hostname/domain pada scope.yaml tidak dapat ditentukan.")
+
+    ports = item.get("ports") if isinstance(item.get("ports"), list) else []
     normalized_ports: list[int] = []
     for port in ports:
         try:
@@ -528,27 +438,13 @@ def target_from_context() -> tuple[str, str]:
         except (TypeError, ValueError):
             continue
 
-    if not hostname and url:
-        hostname = urlparse(url).hostname or ""
-
-    if not hostname:
-        raise SessionError(
-            "Hostname/domain pada scope.yaml tidak dapat ditentukan."
-        )
-
-    # Prefer an explicit URL if the scope provides one. Otherwise select HTTPS
-    # when port 443 is authorized, then HTTP when port 80 is authorized.
     if not url:
         if 443 in normalized_ports:
             url = f"https://{hostname}"
         elif 80 in normalized_ports:
             url = f"http://{hostname}"
-
-    if not url:
-        raise SessionError(
-            "Target HTTP/HTTPS pada scope.yaml tidak dapat ditentukan. "
-            "Pastikan scope.in_scope memiliki hostname/domain dan port 80 atau 443."
-        )
+        else:
+            url = f"https://{hostname}"
 
     return hostname, normalize_url(url)
 
@@ -556,31 +452,25 @@ def target_from_context() -> tuple[str, str]:
 def validate_target_url(url: str) -> str:
     hostname, base_url = target_from_context()
     normalized = normalize_url(url, base_url)
-
     target_host = (urlparse(normalized).hostname or "").lower()
     if target_host != hostname.lower():
         raise SessionError(
             "URL berada di luar hostname scope aktif. "
             f"Expected: {hostname}; Found: {target_host or '-'}"
         )
-
     return normalized
 
 
 def account_file() -> Path:
-    """Return the canonical authorized test-account YAML path."""
     return project_root() / "01-preparation" / "account" / "accounts.yaml"
 
 
 def load_account_baseline() -> dict[str, Any]:
-    """Load the canonical account artifact for the active project."""
     path = account_file()
     data = load_yaml(path, "accounts.yaml")
 
     if str(data.get("project_id", "")).strip() != active_context().project_id:
-        raise SessionError(
-            "project_id accounts.yaml tidak sesuai active project."
-        )
+        raise SessionError("project_id accounts.yaml tidak sesuai active project.")
 
     schema_version = str(data.get("schema_version", "")).strip()
     if schema_version != "2.0":
@@ -588,51 +478,35 @@ def load_account_baseline() -> dict[str, Any]:
             f"schema_version accounts.yaml tidak didukung: {schema_version or '-'}"
         )
 
-    accounts = data.get("accounts")
-    if not isinstance(accounts, list):
+    if not isinstance(data.get("accounts"), list):
         raise SessionError("Field 'accounts' pada accounts.yaml harus berupa list.")
 
     return data
 
 
 def validate_account(account_id: str) -> dict[str, Any]:
-    """Read one authorized account record without exposing credential plaintext."""
     account_id = str(account_id or "").strip()
     if not account_id:
         raise SessionError("account_id wajib diisi.")
 
     data = load_account_baseline()
-
     for item in data["accounts"]:
         if not isinstance(item, dict):
             continue
         if str(item.get("account_id", "")).strip().lower() != account_id.lower():
             continue
-
         if str(item.get("status", "")).strip().lower() != "active":
             raise SessionError(f"Test account {account_id} tidak active.")
-
         credentials = item.get("credentials")
         if not isinstance(credentials, dict):
-            raise SessionError(
-                f"Test account {account_id} tidak memiliki blok credentials."
-            )
-
+            raise SessionError(f"Test account {account_id} tidak memiliki blok credentials.")
         if not str(credentials.get("username", "")).strip():
-            raise SessionError(
-                f"Test account {account_id} tidak memiliki encrypted username."
-            )
-
+            raise SessionError(f"Test account {account_id} tidak memiliki encrypted username.")
         if not str(credentials.get("password", "")).strip():
-            raise SessionError(
-                f"Test account {account_id} tidak memiliki encrypted password."
-            )
-
+            raise SessionError(f"Test account {account_id} tidak memiliki encrypted password.")
         return item
 
-    raise SessionError(
-        f"Test account {account_id} tidak ditemukan pada {account_file()}."
-    )
+    raise SessionError(f"Test account {account_id} tidak ditemukan pada {account_file()}.")
 
 
 # ---------------------------------------------------------------------------
@@ -643,40 +517,26 @@ def encrypt_session_value(value: str) -> str:
     value = str(value or "")
     if not value:
         raise SessionError("Session value tidak boleh kosong.")
-
     try:
-        return encrypt(
-            value,
-            project_id=active_context().project_id,
-        )
+        return encrypt(value, project_id=active_context().project_id)
     except SecretsError as exc:
-        raise SessionError(
-            f"Gagal mengenkripsi session value: {exc}"
-        ) from exc
+        raise SessionError(f"Gagal mengenkripsi session value: {exc}") from exc
 
 
 def decrypt_session_value(ciphertext: str) -> str:
     if not ciphertext:
         raise SessionError("Encrypted session value kosong.")
-
     try:
-        return decrypt(
-            ciphertext,
-            project_id=active_context().project_id,
-        )
+        return decrypt(ciphertext, project_id=active_context().project_id)
     except SecretsError as exc:
-        raise SessionError(
-            f"Gagal mendekripsi session value: {exc}"
-        ) from exc
+        raise SessionError(f"Gagal mendekripsi session value: {exc}") from exc
 
 
 def verify_encryption_key() -> None:
     try:
         verify_key(active_context().project_id)
     except SecretsError as exc:
-        raise SessionError(
-            f"Project encryption key tidak valid: {exc}"
-        ) from exc
+        raise SessionError(f"Project encryption key tidak valid: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -688,15 +548,9 @@ def session_records(data: dict[str, Any]) -> list[dict[str, Any]]:
     if value is None:
         data["sessions"] = []
         return data["sessions"]
-
     if not isinstance(value, list):
         raise SessionError("Field 'sessions' pada session.yaml harus berupa list.")
-
-    records: list[dict[str, Any]] = []
-    for item in value:
-        if isinstance(item, dict):
-            records.append(item)
-    return records
+    return [item for item in value if isinstance(item, dict)]
 
 
 def next_session_id(records: list[dict[str, Any]]) -> str:
@@ -750,25 +604,15 @@ def response_body_info(response: requests.Response) -> dict[str, Any]:
 def safe_headers(response: requests.Response) -> dict[str, str]:
     result: dict[str, str] = {}
     for key, value in response.headers.items():
-        lower = key.lower()
-        if lower in {
-            "authorization",
-            "proxy-authorization",
-            "cookie",
-            "set-cookie",
-        }:
+        if key.lower() in {"authorization", "proxy-authorization", "cookie", "set-cookie"}:
             result[key] = "[REDACTED]"
         else:
             result[key] = str(value)
     return result
 
 
-def cookie_attributes_from_response(
-    response: requests.Response,
-) -> list[dict[str, Any]]:
+def cookie_attributes_from_response(response: requests.Response) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-
-    # get_all() preserves multiple Set-Cookie values where available.
     raw_values: list[str] = []
     try:
         raw_values = response.raw.headers.get_all("Set-Cookie") or []
@@ -782,10 +626,7 @@ def cookie_attributes_from_response(
         try:
             cookie.load(raw_value)
         except Exception:
-            records.append({
-                "parse_error": True,
-                "raw": "[REDACTED]",
-            })
+            records.append({"parse_error": True, "raw": "[REDACTED]"})
             continue
 
         for name, morsel in cookie.items():
@@ -811,14 +652,10 @@ def build_cookie_session(record: dict[str, Any]) -> requests.Session:
 
     name = str(auth.get("name", "")).strip()
     encrypted = str(auth.get("value_encrypted", "")).strip()
-
     if not name or not encrypted:
-        raise SessionError(
-            "Session cookie/token belum memiliki name dan encrypted value."
-        )
+        raise SessionError("Session cookie/token belum memiliki name dan encrypted value.")
 
     value = decrypt_session_value(encrypted)
-
     session = requests.Session()
     cookie_type = str(auth.get("type", "cookie")).lower()
 
@@ -826,23 +663,19 @@ def build_cookie_session(record: dict[str, Any]) -> requests.Session:
         session.cookies.set(
             name,
             value,
-            domain=urlparse(str(record.get("target", {}).get("url", ""))).hostname
-            or None,
+            domain=urlparse(str(record.get("target", {}).get("url", ""))).hostname or None,
             path=str(auth.get("path") or "/"),
         )
     else:
-        # Generic token mode. The header name is explicitly stored in metadata.
         header_name = str(auth.get("header_name") or "Authorization")
         session.headers.update({header_name: value})
 
-    # Do not keep the plaintext value in the record.
     value = ""
     return session
 
 
-
 # ---------------------------------------------------------------------------
-# Authentication / browser-assisted session capture
+# Browser launcher & authentication helpers
 # ---------------------------------------------------------------------------
 
 KNOWN_SESSION_COOKIE_NAMES = {
@@ -867,26 +700,36 @@ HUMAN_CHALLENGE_MARKERS = (
     "checking your browser",
     "challenge-platform",
 )
-USERNAME_FIELD_NAMES = (
-    "username",
-    "user",
-    "userid",
-    "user_id",
-    "email",
-    "login",
-)
+USERNAME_FIELD_NAMES = ("username", "user", "userid", "user_id", "email", "login")
 PASSWORD_FIELD_NAMES = ("password", "pass", "passwd")
 DEFAULT_LOGIN_PATHS = ("/login", "/loginuser")
 
 
+def _launch_browser(playwright: Any, headless: bool = False) -> Any:
+    """Launch a normal maximized browser window for manual human interaction."""
+    args = ["--disable-blink-features=AutomationControlled"]
+    if not headless:
+        args.append("--start-maximized")
+
+    launch_kwargs: dict[str, Any] = {
+        "headless": headless,
+        "args": args,
+        "ignore_default_args": ["--enable-automation"],
+    }
+    if not headless:
+        try:
+            return playwright.chromium.launch(channel="chrome", **launch_kwargs)
+        except Exception:
+            pass
+    return playwright.chromium.launch(**launch_kwargs)
+
+
 def html_human_interaction_info(html: str) -> dict[str, Any]:
-    """Classify obvious human-interaction challenges without bypassing them."""
     lower = str(html or "").lower()
     matches: list[str] = []
     for marker in HUMAN_CHALLENGE_MARKERS:
         if marker in lower and marker not in matches:
             matches.append(marker)
-
     return {
         "detected": bool(matches),
         "classification": (
@@ -903,7 +746,6 @@ def login_url_from_target(base_url: str) -> str:
 
 
 def parse_login_form(html: str, page_url: str) -> dict[str, Any]:
-    """Extract a normal username/password form without submitting it."""
     try:
         from bs4 import BeautifulSoup
     except ImportError as exc:
@@ -983,9 +825,7 @@ def session_cookie_from_cookies(
     cookies: list[dict[str, Any]],
     preferred_name: str = "",
 ) -> Optional[dict[str, Any]]:
-    """Select a session cookie from Playwright/normalized cookie metadata."""
     preferred = str(preferred_name or "").strip().lower()
-
     ranked: list[tuple[int, dict[str, Any]]] = []
     for item in cookies:
         name = str(item.get("name") or "").strip()
@@ -1018,10 +858,8 @@ def session_cookie_from_cookies(
 
 
 def normalized_cookie_metadata(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize browser cookie metadata and redact all values."""
-    result: list[dict[str, Any]] = []
-    for item in cookies:
-        result.append({
+    return [
+        {
             "name": item.get("name"),
             "domain": item.get("domain"),
             "path": item.get("path"),
@@ -1030,44 +868,27 @@ def normalized_cookie_metadata(cookies: list[dict[str, Any]]) -> list[dict[str, 
             "samesite": item.get("sameSite", item.get("samesite")),
             "expires_present": item.get("expires") not in (None, -1, 0),
             "value": "[REDACTED]",
-        })
-    return result
+        }
+        for item in cookies
+    ]
 
 
 def get_authorized_credentials(account_id: str) -> tuple[str, str]:
-    """
-    Read encrypted credentials directly from accounts.yaml and decrypt them
-    through preparation.secrets. Plaintext exists only in memory.
-    """
     account = validate_account(account_id)
     credentials = account.get("credentials") or {}
-
     encrypted_username = str(credentials.get("username") or "").strip()
     encrypted_password = str(credentials.get("password") or "").strip()
-
     if not encrypted_username or not encrypted_password:
-        raise SessionError(
-            f"Credential test account {account_id} tidak lengkap."
-        )
+        raise SessionError(f"Credential test account {account_id} tidak lengkap.")
 
     try:
-        username = decrypt(
-            encrypted_username,
-            project_id=active_context().project_id,
-        )
-        password = decrypt(
-            encrypted_password,
-            project_id=active_context().project_id,
-        )
+        username = decrypt(encrypted_username, project_id=active_context().project_id)
+        password = decrypt(encrypted_password, project_id=active_context().project_id)
     except SecretsError as exc:
-        raise SessionError(
-            f"Gagal mendekripsi credential test account {account_id}: {exc}"
-        ) from exc
+        raise SessionError(f"Gagal mendekripsi credential test account {account_id}: {exc}") from exc
 
     if not username or not password:
-        raise SessionError(
-            f"Credential test account {account_id} hasil decrypt kosong."
-        )
+        raise SessionError(f"Credential test account {account_id} hasil decrypt kosong.")
 
     return username, password
 
@@ -1077,20 +898,14 @@ def find_login_form_with_requests(
     timeout: int,
 ) -> tuple[requests.Session, requests.Response, dict[str, Any]]:
     session = requests.Session()
-    response = session.get(
-        login_url,
-        timeout=timeout,
-        allow_redirects=False,
-    )
+    response = session.get(login_url, timeout=timeout, allow_redirects=False)
     if response.status_code >= 500:
         raise SessionError(
             f"GET login mengembalikan HTTP {response.status_code}; "
             "automatic authentication tidak dilanjutkan."
         )
-
     form = parse_login_form(response.text, response.url or login_url)
     return session, response, form
-
 
 
 AUTH_OUTCOME_SUCCESS = "SUCCESS"
@@ -1129,12 +944,14 @@ AUTHENTICATED_STATE_MARKERS = (
     "welcome",
 )
 
+
 def _normalized_path(value: str) -> str:
     parsed = urlparse(str(value or ""))
     path = parsed.path or "/"
     if not path.startswith("/"):
         path = "/" + path
     return path.rstrip("/").lower() or "/"
+
 
 def _auth_url(value: str, base: str = "") -> str:
     raw = str(value or "").strip()
@@ -1145,33 +962,33 @@ def _auth_url(value: str, base: str = "") -> str:
     except Exception:
         return raw
 
+
 def _auth_login_paths(login_url: str, login_action_url: str = "") -> set[str]:
-    paths = {
-        _normalized_path(login_url),
-        _normalized_path(login_action_url),
-        "/login",
+    return {
+        item
+        for item in (_normalized_path(login_url), _normalized_path(login_action_url), "/login")
+        if item
     }
-    return {item for item in paths if item}
+
 
 def _body_has_login_form(html: str) -> bool:
     try:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(str(html or ""), "html.parser")
-        password = soup.find(
-            "input",
-            attrs={"type": re.compile("^password$", re.I)},
-        )
-        return password is not None
+        return soup.find("input", attrs={"type": re.compile("^password$", re.I)}) is not None
     except Exception:
         return False
+
 
 def _authentication_failure_reasons(html: str) -> list[str]:
     lower = re.sub(r"\s+", " ", str(html or "").lower())
     return [marker for marker in AUTH_FAILURE_MARKERS if marker in lower]
 
+
 def _authenticated_state_signals(html: str) -> list[str]:
     lower = re.sub(r"\s+", " ", str(html or "").lower())
     return [marker for marker in AUTHENTICATED_STATE_MARKERS if marker in lower]
+
 
 def authentication_outcome_engine(
     *,
@@ -1184,24 +1001,8 @@ def authentication_outcome_engine(
     session_cookie_present: bool,
     response_body: str = "",
 ) -> dict[str, Any]:
-    """
-    Decide authentication outcome from multiple independent signals.
-
-    Rules:
-      - HTTP rejection or explicit login failure -> FAILED.
-      - Missing POST capture -> UNCONFIRMED.
-      - Redirect/navigation back to a login endpoint -> FAILED.
-      - A pre-existing session cookie is never sufficient evidence.
-      - SUCCESS requires: captured POST, non-rejection response, navigation
-        away from login, a usable session cookie, no login form/failure
-        indicators on the resulting page.
-      - If evidence is insufficient -> UNCONFIRMED.
-    """
     reasons: list[str] = []
-    normalized_login_paths = _auth_login_paths(
-        login_url,
-        login_action_url,
-    )
+    normalized_login_paths = _auth_login_paths(login_url, login_action_url)
     resolved_location = _auth_url(location, login_url)
     resolved_current = _auth_url(current_url, login_url)
 
@@ -1213,26 +1014,16 @@ def authentication_outcome_engine(
 
     if post_status in AUTH_REJECTION_STATUSES:
         reasons.append(f"authentication response HTTP {post_status} indicates rejection")
-
     if failure_markers:
-        reasons.append(
-            "explicit login failure indicator: " + ", ".join(failure_markers[:5])
-        )
+        reasons.append("explicit login failure indicator: " + ", ".join(failure_markers[:5]))
 
-    destination_is_login = (
-        destination_path in normalized_login_paths
-        or destination_path == "/login"
-    )
-
+    destination_is_login = destination_path in normalized_login_paths or destination_path == "/login"
     if destination_is_login:
         reasons.append("redirect/navigation kembali ke login endpoint")
-
     if not post_captured:
         reasons.append("authentication POST tidak tertangkap")
-
     if not session_cookie_present:
         reasons.append("usable session cookie tidak tersedia")
-
     if login_form_present:
         reasons.append("halaman hasil masih memiliki login form")
 
@@ -1245,20 +1036,13 @@ def authentication_outcome_engine(
         and not login_form_present
         and destination_path not in {"", "/"}
     ):
-        # A login-form-free page reached through the authentication flow,
-        # together with the authenticated session cookie, is the automatic
-        # authenticated-state confirmation. Explicit markers strengthen the
-        # evidence but are not mandatory because applications vary.
         outcome = AUTH_OUTCOME_SUCCESS
         reasons.append("post-login page reached without login form/failure indicators")
-    elif (
-        post_captured
-        and (
-            destination_is_login
-            or post_status in AUTH_REJECTION_STATUSES
-            or failure_markers
-            or login_form_present
-        )
+    elif post_captured and (
+        destination_is_login
+        or post_status in AUTH_REJECTION_STATUSES
+        or failure_markers
+        or login_form_present
     ):
         outcome = AUTH_OUTCOME_FAILED
     else:
@@ -1284,6 +1068,7 @@ def authentication_outcome_engine(
         "requires_review": outcome == AUTH_OUTCOME_UNCONFIRMED,
     }
 
+
 def _post_login_http_verification(
     session: requests.Session,
     destination_url: str,
@@ -1300,11 +1085,7 @@ def _post_login_http_verification(
         }
 
     try:
-        response = session.get(
-            destination_url,
-            timeout=timeout,
-            allow_redirects=False,
-        )
+        response = session.get(destination_url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         return {
             "verified": False,
@@ -1343,6 +1124,7 @@ def _post_login_http_verification(
         ),
     }
 
+
 def automatic_http_authentication(
     login_url: str,
     username: str,
@@ -1350,7 +1132,6 @@ def automatic_http_authentication(
     preferred_cookie_name: str,
     timeout: int,
 ) -> dict[str, Any]:
-    """Perform one bounded authorized login attempt with outcome verification."""
     session, response, form = find_login_form_with_requests(login_url, timeout)
 
     challenge = form.get("human_interaction") or {}
@@ -1407,9 +1188,8 @@ def automatic_http_authentication(
             "login_status": login_response.status_code,
         }
 
-    cookies: list[dict[str, Any]] = []
-    for cookie in session.cookies:
-        cookies.append({
+    cookies = [
+        {
             "name": cookie.name,
             "domain": cookie.domain,
             "path": cookie.path,
@@ -1417,30 +1197,28 @@ def automatic_http_authentication(
             "httponly": False,
             "samesite": None,
             "value": cookie.value,
-        })
+        }
+        for cookie in session.cookies
+    ]
 
     selected = session_cookie_from_cookies(cookies, preferred_cookie_name)
     location = str(login_response.headers.get("Location") or "")
-    destination = urljoin(
-        str(response.url or login_url),
-        location,
-    ) if location else ""
+    destination = urljoin(str(response.url or login_url), location) if location else ""
 
-    verification = _post_login_http_verification(
-        session,
-        destination,
-        login_url,
-        timeout,
-    ) if destination and _normalized_path(destination) not in _auth_login_paths(
-        login_url,
-        str(form.get("action") or ""),
-    ) else {
-        "verified": False,
-        "status": None,
-        "url": destination,
-        "body": "",
-        "reason": "Authentication redirect kembali ke login; post-login verification tidak dilakukan.",
-    }
+    verification = (
+        _post_login_http_verification(session, destination, login_url, timeout)
+        if destination
+        and _normalized_path(destination) not in _auth_login_paths(
+            login_url, str(form.get("action") or "")
+        )
+        else {
+            "verified": False,
+            "status": None,
+            "url": destination,
+            "body": "",
+            "reason": "Authentication redirect kembali ke login; post-login verification tidak dilakukan.",
+        }
+    )
 
     body = str(verification.get("body") or "")
     engine = authentication_outcome_engine(
@@ -1473,595 +1251,18 @@ def automatic_http_authentication(
         "location": location,
         "post_login_url": str(verification.get("url") or destination or ""),
         "cookies": normalized_cookie_metadata(cookies),
-        "selected_cookie": (
-            {**selected, "value": "[REDACTED]"} if selected else None
-        ),
+        "selected_cookie": {**selected, "value": "[REDACTED]"} if selected else None,
         "session_value": selected.get("value") if selected else "",
-        "post_login_verification": {
-            key: value for key, value in verification.items() if key != "body"
-        },
+        "post_login_verification": {k: v for k, v in verification.items() if k != "body"},
         "authentication_engine": engine,
         "requires_review": bool(engine["requires_review"]),
         "reason": (
-            "Authorized HTTP login berhasil dan post-login authenticated state "
-            "terverifikasi."
+            "Authorized HTTP login berhasil dan post-login authenticated state terverifikasi."
             if engine["success"]
-            else "Authentication outcome "
-            + str(engine["outcome"])
-            + ": "
-            + "; ".join(engine["reasons"])
+            else f"Authentication outcome {engine['outcome']}: " + "; ".join(engine["reasons"])
         ),
     }
 
-
-def browser_authentication(
-    login_url: str,
-    username: str,
-    password: str,
-    preferred_cookie_name: str,
-    timeout: int,
-    browser_wait: int,
-) -> dict[str, Any]:
-    """
-    Use a visible Playwright browser when human interaction is required.
-
-    Normal browser authentication uses the same capture baseline as
-    --debug-login:
-      - discover the rendered login form action before authentication;
-      - capture cookies before login;
-      - capture the actual authentication POST;
-      - capture the POST response and navigation/redirect;
-      - capture cookies after login;
-      - compare the preferred session cookie before/after authentication;
-      - return the authenticated session value for encrypted persistence.
-
-    Unlike --debug-login, normal mode:
-      - never prints plaintext cookie/session values;
-      - keeps the existing automatic-submit behavior when no challenge exists;
-      - persists the selected authenticated session through cmd_add().
-    """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise SessionError(
-            "Playwright belum terinstall; browser emulator diperlukan karena "
-            "login membutuhkan human interaction."
-        ) from exc
-
-    timeout_ms = max(5, int(timeout)) * 1000
-    wait_seconds = max(30, int(browser_wait))
-
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
-        page.set_default_timeout(timeout_ms)
-
-        login_post_request: Optional[Any] = None
-        login_post_response: Optional[Any] = None
-        post_data: str = ""
-        navigation_urls: list[str] = []
-        login_action_url = ""
-        login_method = ""
-
-        def on_request(request: Any) -> None:
-            nonlocal login_post_request, post_data
-
-            try:
-                if request.method.upper() != "POST":
-                    return
-
-                if login_post_request is not None:
-                    return
-
-                request_url = str(request.url)
-                normalized_request = request_url.rstrip("/")
-                normalized_action = login_action_url.rstrip("/")
-
-                # Match the actual rendered form action. Do not assume that
-                # /login is also the authentication POST endpoint.
-                if normalized_action and normalized_request == normalized_action:
-                    login_post_request = request
-                    try:
-                        post_data = request.post_data or ""
-                    except Exception:
-                        post_data = ""
-            except Exception:
-                return
-
-        def on_response(response: Any) -> None:
-            nonlocal login_post_response
-
-            try:
-                request = response.request
-                if (
-                    login_post_request is not None
-                    and request is login_post_request
-                ):
-                    login_post_response = response
-            except Exception:
-                return
-
-        def on_navigation(frame: Any) -> None:
-            try:
-                if frame == page.main_frame:
-                    current = str(frame.url)
-                    if current and (
-                        not navigation_urls or navigation_urls[-1] != current
-                    ):
-                        navigation_urls.append(current)
-            except Exception:
-                return
-
-        page.on("request", on_request)
-        page.on("response", on_response)
-        page.on("framenavigated", on_navigation)
-
-        try:
-            page.goto(
-                login_url,
-                wait_until="domcontentloaded",
-                timeout=timeout_ms,
-            )
-            navigation_urls.append(page.url)
-
-            page_html = page.content()
-            before_cookies = context.cookies()
-            challenge = html_human_interaction_info(page_html)
-
-            # Synchronize normal mode with the debug baseline: discover the
-            # actual POST action from the rendered login form before the user
-            # can submit the form.
-            try:
-                browser_form = parse_login_form(page_html, page.url)
-                login_action_url = str(
-                    browser_form.get("action") or ""
-                ).strip()
-                login_method = str(
-                    browser_form.get("method") or "post"
-                ).upper()
-            except SessionError as exc:
-                raise SessionError(
-                    f"Browser: form login tidak dapat dianalisis: {exc}"
-                ) from exc
-
-            password_locator = page.locator('input[type="password"]').first
-            if password_locator.count() == 0:
-                raise SessionError(
-                    "Browser: input password tidak ditemukan."
-                )
-
-            username_locator = None
-            for selector in (
-                'input[name="username"]',
-                'input[name="email"]',
-                'input[name="user"]',
-                'input[autocomplete="username"]',
-                'input[type="email"]',
-                'input[type="text"]',
-            ):
-                candidate = page.locator(selector).first
-                if candidate.count() > 0:
-                    username_locator = candidate
-                    break
-
-            if username_locator is None:
-                raise SessionError(
-                    "Browser: input username/email tidak ditemukan."
-                )
-
-            username_locator.fill(username)
-            password_locator.fill(password)
-
-            print(f"[STEP] Login page      : {page.url}")
-            print(f"[STEP] Login method    : {login_method}")
-            print(
-                f"[STEP] Login POST URL  : "
-                f"{login_action_url or '-'}"
-            )
-            print(
-                f"[STEP] HTTP challenge  : "
-                f"{challenge.get('classification')}"
-            )
-
-            if challenge.get("markers"):
-                print(
-                    "[INFO] Challenge markers: "
-                    + ", ".join(
-                        str(x) for x in challenge["markers"]
-                    )
-                )
-
-            if challenge.get("detected"):
-                print(
-                    "[INFO] Human interaction diperlukan. "
-                    "Selesaikan challenge/login pada browser yang dibuka."
-                )
-                print(
-                    f"[INFO] Browser akan menunggu maksimal "
-                    f"{wait_seconds} detik."
-                )
-            else:
-                # Preserve the existing normal-mode behavior:
-                # if there is no human challenge, submit automatically.
-                submit = page.locator(
-                    'button[type="submit"], input[type="submit"]'
-                ).first
-
-                if submit.count() > 0:
-                    submit.click()
-                else:
-                    password_locator.press("Enter")
-
-            # Baseline debug waits for the actual authentication POST.
-            deadline = __import__("time").monotonic() + wait_seconds
-            while (
-                __import__("time").monotonic() < deadline
-                and login_post_request is None
-            ):
-                page.wait_for_timeout(250)
-
-            # Preserve a useful authenticated-cookie fallback if an
-            # application submits through an endpoint that Playwright cannot
-            # associate with the discovered form action. However, when the
-            # actual POST is captured, the captured POST remains authoritative.
-            if login_post_request is None:
-                after_timeout = context.cookies()
-                selected = session_cookie_from_cookies(
-                    after_timeout,
-                    preferred_cookie_name,
-                )
-                engine = authentication_outcome_engine(
-                    login_url=login_url,
-                    login_action_url=login_action_url,
-                    post_captured=False,
-                    post_status=None,
-                    location="",
-                    current_url=page.url,
-                    session_cookie_present=bool(selected),
-                    response_body=page.content(),
-                )
-                return {
-                    "success": False,
-                    "authentication_outcome": engine["outcome"],
-                    "mode": "browser",
-                    "human_interaction_required": bool(
-                        challenge.get("detected")
-                    ),
-                    "human_interaction": challenge,
-                    "post_captured": False,
-                    "login_method": login_method,
-                    "login_action_url": login_action_url,
-                    "login_status": None,
-                    "location": "",
-                    "post_login_url": page.url,
-                    "navigation_urls": navigation_urls,
-                    "url_after_login": page.url,
-                    "cookie_before": normalized_cookie_metadata(
-                        before_cookies
-                    ),
-                    "cookie_after": normalized_cookie_metadata(
-                        after_timeout
-                    ),
-                    "cookie_comparison": _debug_print_cookie_comparison(
-                        before_cookies,
-                        after_timeout,
-                        preferred_cookie_name,
-                    ),
-                    "reason": (
-                        "Browser login selesai/timeout tetapi POST login "
-                        "yang sesuai dengan form action tidak tertangkap."
-                    ),
-                    "cookies": normalized_cookie_metadata(after_timeout),
-                    "selected_cookie": (
-                        {**selected, "value": "[REDACTED]"}
-                        if selected
-                        else None
-                    ),
-                    "session_value": (
-                        str(selected.get("value") or "")
-                        if selected
-                        else ""
-                    ),
-                }
-
-            # Wait briefly for the response/navigation associated with the
-            # captured authentication POST. The response may already be
-            # available immediately for 303/302 authentication flows.
-            response_deadline = __import__("time").monotonic() + min(
-                10,
-                max(2, int(browser_wait)),
-            )
-            while (
-                __import__("time").monotonic() < response_deadline
-                and login_post_response is None
-            ):
-                page.wait_for_timeout(100)
-
-            after_cookies = context.cookies()
-
-            selected = session_cookie_from_cookies(
-                after_cookies,
-                preferred_cookie_name,
-            )
-
-            comparison = _debug_print_cookie_comparison(
-                before_cookies,
-                after_cookies,
-                preferred_cookie_name,
-            )
-
-            login_status: Optional[int] = None
-            location = ""
-            if login_post_response is not None:
-                try:
-                    login_status = int(login_post_response.status)
-                except Exception:
-                    login_status = None
-
-                try:
-                    location = str(
-                        login_post_response.headers.get("location") or ""
-                    )
-                except Exception:
-                    location = ""
-
-            response_body = ""
-            try:
-                response_body = page.content()
-            except Exception:
-                response_body = ""
-
-            engine = authentication_outcome_engine(
-                login_url=login_url,
-                login_action_url=login_action_url,
-                post_captured=login_post_request is not None,
-                post_status=login_status,
-                location=location,
-                current_url=page.url,
-                session_cookie_present=bool(selected),
-                response_body=response_body,
-            )
-
-            authenticated_indication = bool(engine["success"])
-            preferred_changed = bool(comparison.get("preferred_changed"))
-            potential_session_hijacking = bool(
-                authenticated_indication
-                and preferred_cookie_name
-                and not preferred_changed
-                and comparison.get("preferred_before") is not None
-                and comparison.get("preferred_after") is not None
-            )
-
-            if login_post_request is not None:
-                print()
-                print("=" * 72)
-                print(" LOGIN POST REQUEST")
-                print("=" * 72)
-                print(f"Method       : {login_post_request.method}")
-                print(f"URL          : {login_post_request.url}")
-
-                request_headers: dict[str, str] = {}
-                try:
-                    for key, value in (
-                        login_post_request.all_headers().items()
-                    ):
-                        lower = key.lower()
-                        if lower in {
-                            "cookie",
-                            "authorization",
-                            "proxy-authorization",
-                        }:
-                            request_headers[key] = "[REDACTED]"
-                        else:
-                            request_headers[key] = str(value)
-                except Exception:
-                    request_headers = {}
-
-                if request_headers:
-                    print("Headers:")
-                    for key, value in sorted(request_headers.items()):
-                        print(f"  {key}: {value}")
-
-                print("POST fields:")
-                safe_fields = _debug_safe_post_fields(post_data)
-                if safe_fields:
-                    for field in safe_fields:
-                        print(
-                            f"  {field['name']} = "
-                            f"{field['value']}"
-                        )
-                else:
-                    print(
-                        "  [body tidak dapat diparse "
-                        "sebagai form-urlencoded]"
-                    )
-
-            print()
-            print("=" * 72)
-            print(" LOGIN POST RESPONSE")
-            print("=" * 72)
-
-            if login_post_response is not None:
-                print(f"Status       : {login_status}")
-                print(
-                    f"Location     : "
-                    f"{location or '-'}"
-                )
-            else:
-                print("Status       : [NOT CAPTURED]")
-                print("Location     : -")
-
-            print()
-            print("=" * 72)
-            print(" NAVIGATION")
-            print("=" * 72)
-            if navigation_urls:
-                for item in navigation_urls:
-                    print(f"  {item}")
-            else:
-                print("  [none]")
-
-            # Do not print cookie values in normal mode. The comparison helper
-            # intentionally prints names/status only; its returned before/after
-            # records contain raw values, so they must never be persisted.
-            print()
-            print("=" * 72)
-            print(" COOKIE / SESSION COMPARISON")
-            print("=" * 72)
-            print(f"Cookies sebelum : {len(before_cookies)}")
-            print(f"Cookies sesudah : {len(after_cookies)}")
-            print(
-                "Cookie baru     : "
-                + (
-                    ", ".join(comparison.get("added") or [])
-                    or "-"
-                )
-            )
-            print(
-                "Cookie hilang   : "
-                + (
-                    ", ".join(comparison.get("removed") or [])
-                    or "-"
-                )
-            )
-            print(
-                "Cookie berubah  : "
-                + (
-                    ", ".join(comparison.get("changed") or [])
-                    or "-"
-                )
-            )
-            print(
-                "Cookie tetap    : "
-                + (
-                    ", ".join(comparison.get("unchanged") or [])
-                    or "-"
-                )
-            )
-
-            if preferred_cookie_name:
-                print()
-                print(
-                    f"Preferred cookie: "
-                    f"{preferred_cookie_name}"
-                )
-                print(
-                    "Status          : "
-                    + (
-                        "BERUBAH/DITERBITKAN ULANG"
-                        if preferred_changed
-                        else "TIDAK BERUBAH"
-                    )
-                )
-
-            print()
-            print("BROWSER LOGIN ASSESSMENT")
-            print(
-                f"POST captured          : "
-                f"{'YES' if login_post_request is not None else 'NO'}"
-            )
-            print(
-                f"POST response          : "
-                f"{login_status if login_status is not None else '-'}"
-            )
-            print(
-                f"Redirect/navigation    : "
-                f"{'YES' if len(navigation_urls) > 1 else 'NO'}"
-            )
-            print(
-                f"Preferred cookie change: "
-                f"{'YES' if preferred_changed else 'NO'}"
-            )
-            print(
-                f"Authentication outcome : {engine['outcome']}"
-            )
-            print(
-                f"Post-login verification: "
-                f"{'PASS' if engine['success'] else 'REVIEW/FAIL'}"
-            )
-            if engine.get("authenticated_state_signals"):
-                print(
-                    "Authenticated signals : "
-                    + ", ".join(engine["authenticated_state_signals"])
-                )
-            if engine.get("failure_markers"):
-                print(
-                    "Failure indicators    : "
-                    + ", ".join(engine["failure_markers"])
-                )
-
-
-            if potential_session_hijacking:
-                print(
-                    "Potential session hijacking: "
-                    "REVIEW - session identifier tidak berubah "
-                    "setelah login"
-                )
-                print(
-                    "[REVIEW] Session/cookie yang sama sebelum dan "
-                    "sesudah authentication berpotensi dapat direplay "
-                    "jika diperoleh pihak lain. Lakukan controlled "
-                    "session-replay test untuk mengonfirmasi; ini "
-                    "BUKAN finding otomatis."
-                )
-
-            return {
-                "success": authenticated_indication,
-                "authentication_outcome": engine["outcome"],
-                "mode": "browser",
-                "human_interaction_required": bool(
-                    challenge.get("detected")
-                ),
-                "human_interaction": challenge,
-                "post_captured": login_post_request is not None,
-                "login_method": login_method,
-                "login_action_url": login_action_url,
-                "login_status": login_status,
-                "location": location,
-                "post_login_url": (
-                    urljoin(login_action_url or login_url, location)
-                    if location
-                    else str(page.url or "")
-                ),
-                "navigation_urls": navigation_urls,
-                "url_after_login": page.url,
-                "cookie_before": normalized_cookie_metadata(
-                    before_cookies
-                ),
-                "cookie_after": normalized_cookie_metadata(
-                    after_cookies
-                ),
-                "cookie_comparison": comparison,
-                "preferred_cookie_changed": preferred_changed,
-                "potential_session_hijacking": potential_session_hijacking,
-                "authentication_engine": engine,
-                "requires_review": bool(engine.get("requires_review")),
-                "reason": (
-                    "Authorized browser login completed and authenticated "
-                    "state verified."
-                    if authenticated_indication
-                    else (
-                        "Authentication outcome "
-                        + str(engine.get("outcome"))
-                        + ": "
-                        + "; ".join(engine.get("reasons") or [])
-                    )
-                ),
-                "cookies": normalized_cookie_metadata(after_cookies),
-                "selected_cookie": (
-                    {**selected, "value": "[REDACTED]"}
-                    if selected
-                    else None
-                ),
-                "session_value": (
-                    str(selected.get("value") or "")
-                    if selected
-                    else ""
-                ),
-            }
-        finally:
-            browser.close()
 
 def _debug_cookie_key(cookie: dict[str, Any]) -> tuple[str, str, str]:
     return (
@@ -2076,24 +1277,12 @@ def _debug_cookie_map(cookies: list[dict[str, Any]]) -> dict[tuple[str, str, str
 
 
 def _debug_safe_post_fields(post_data: str) -> list[dict[str, str]]:
-    """Parse POST form data while keeping passwords/tokens/cookies redacted."""
     if not post_data:
         return []
-
     sensitive_tokens = (
-        "password",
-        "passwd",
-        "pass",
-        "pwd",
-        "csrf",
-        "xsrf",
-        "token",
-        "secret",
-        "authorization",
-        "cookie",
-        "session",
+        "password", "passwd", "pass", "pwd", "csrf", "xsrf",
+        "token", "secret", "authorization", "cookie", "session",
     )
-
     fields: list[dict[str, str]] = []
     try:
         parsed = parse_qsl(post_data, keep_blank_values=True)
@@ -2103,27 +1292,18 @@ def _debug_safe_post_fields(post_data: str) -> list[dict[str, str]]:
     for name, value in parsed:
         lower = str(name).strip().lower()
         sensitive = any(token in lower for token in sensitive_tokens)
-        fields.append({
-            "name": str(name),
-            "value": "[REDACTED]" if sensitive else str(value),
-        })
-
+        fields.append({"name": str(name), "value": "[REDACTED]" if sensitive else str(value)})
     return fields
 
 
-def _debug_print_cookies(
-    title: str,
-    cookies: list[dict[str, Any]],
-) -> None:
+def _debug_print_cookies(title: str, cookies: list[dict[str, Any]]) -> None:
     print()
     print("=" * 72)
     print(title)
     print("=" * 72)
-
     if not cookies:
         print("(tidak ada cookie)")
         return
-
     for cookie in cookies:
         print(f"Name       : {cookie.get('name', '-')}")
         print(f"Value      : {cookie.get('value', '')}")
@@ -2153,14 +1333,10 @@ def _debug_print_cookie_comparison(
     unchanged: list[str] = []
 
     for key in sorted(set(before_map) & set(after_map)):
-        old_value = str(before_map[key].get("value") or "")
-        new_value = str(after_map[key].get("value") or "")
-        name = str(key[0])
-
-        if old_value != new_value:
-            changed.append(name)
+        if str(before_map[key].get("value") or "") != str(after_map[key].get("value") or ""):
+            changed.append(str(key[0]))
         else:
-            unchanged.append(name)
+            unchanged.append(str(key[0]))
 
     preferred_changed = False
     preferred_before = None
@@ -2176,9 +1352,7 @@ def _debug_print_cookie_comparison(
                 preferred_after = item
                 break
 
-        if preferred_before is None and preferred_after is not None:
-            preferred_changed = True
-        elif preferred_before is not None and preferred_after is None:
+        if (preferred_before is None) != (preferred_after is None):
             preferred_changed = True
         elif preferred_before is not None and preferred_after is not None:
             preferred_changed = (
@@ -2195,10 +1369,7 @@ def _debug_print_cookie_comparison(
     print(f"Cookie baru     : {', '.join(added) if added else '-'}")
     print(f"Cookie hilang   : {', '.join(removed) if removed else '-'}")
     print(f"Cookie berubah  : {', '.join(sorted(set(changed))) if changed else '-'}")
-    print(
-        f"Cookie tetap    : "
-        f"{', '.join(sorted(set(unchanged))) if unchanged else '-'}"
-    )
+    print(f"Cookie tetap    : {', '.join(sorted(set(unchanged))) if unchanged else '-'}")
 
     if preferred_name:
         print()
@@ -2220,6 +1391,314 @@ def _debug_print_cookie_comparison(
     }
 
 
+def browser_authentication(
+    login_url: str,
+    username: str,
+    password: str,
+    preferred_cookie_name: str,
+    timeout: int,
+    browser_wait: int,
+) -> dict[str, Any]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise SessionError(
+            "Playwright belum terinstall; browser emulator diperlukan karena "
+            "login membutuhkan human interaction."
+        ) from exc
+
+    timeout_ms = max(5, int(timeout)) * 1000
+    wait_seconds = max(30, int(browser_wait))
+
+    with sync_playwright() as playwright:
+        browser = _launch_browser(playwright, headless=False)
+        context = browser.new_context(no_viewport=True)
+        page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+
+        login_post_request: Optional[Any] = None
+        login_post_response: Optional[Any] = None
+        post_data: str = ""
+        navigation_urls: list[str] = []
+        login_action_url = ""
+        login_method = ""
+
+        def on_request(request: Any) -> None:
+            nonlocal login_post_request, post_data
+            try:
+                if request.method.upper() != "POST" or login_post_request is not None:
+                    return
+                if login_action_url and str(request.url).rstrip("/") == login_action_url.rstrip("/"):
+                    login_post_request = request
+                    try:
+                        post_data = request.post_data or ""
+                    except Exception:
+                        post_data = ""
+            except Exception:
+                return
+
+        def on_response(response: Any) -> None:
+            nonlocal login_post_response
+            try:
+                if login_post_request is not None and response.request is login_post_request:
+                    login_post_response = response
+            except Exception:
+                return
+
+        def on_navigation(frame: Any) -> None:
+            try:
+                if frame == page.main_frame:
+                    current = str(frame.url)
+                    if current and (not navigation_urls or navigation_urls[-1] != current):
+                        navigation_urls.append(current)
+            except Exception:
+                return
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+        page.on("framenavigated", on_navigation)
+
+        try:
+            page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            navigation_urls.append(page.url)
+
+            page_html = page.content()
+            before_cookies = context.cookies()
+            challenge = html_human_interaction_info(page_html)
+
+            try:
+                browser_form = parse_login_form(page_html, page.url)
+                login_action_url = str(browser_form.get("action") or "").strip()
+                login_method = str(browser_form.get("method") or "post").upper()
+            except SessionError as exc:
+                raise SessionError(f"Browser: form login tidak dapat dianalisis: {exc}") from exc
+
+            password_locator = page.locator('input[type="password"]').first
+            if password_locator.count() == 0:
+                raise SessionError("Browser: input password tidak ditemukan.")
+
+            username_locator = None
+            for selector in (
+                'input[name="username"]',
+                'input[name="email"]',
+                'input[name="user"]',
+                'input[autocomplete="username"]',
+                'input[type="email"]',
+                'input[type="text"]',
+            ):
+                candidate = page.locator(selector).first
+                if candidate.count() > 0:
+                    username_locator = candidate
+                    break
+
+            if username_locator is None:
+                raise SessionError("Browser: input username/email tidak ditemukan.")
+
+            username_locator.fill(username)
+            password_locator.fill(password)
+
+            print(f"[STEP] Login page      : {page.url}")
+            print(f"[STEP] Login method    : {login_method}")
+            print(f"[STEP] Login POST URL  : {login_action_url or '-'}")
+            print(f"[STEP] HTTP challenge  : {challenge.get('classification')}")
+            if challenge.get("markers"):
+                print("[INFO] Challenge markers: " + ", ".join(str(x) for x in challenge["markers"]))
+
+            if challenge.get("detected"):
+                print(
+                    "[INFO] Human interaction diperlukan. "
+                    "Selesaikan challenge/login pada browser yang dibuka."
+                )
+                print(f"[INFO] Browser akan menunggu maksimal {wait_seconds} detik.")
+            else:
+                submit = page.locator('button[type="submit"], input[type="submit"]').first
+                if submit.count() > 0:
+                    submit.click()
+                else:
+                    password_locator.press("Enter")
+
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline and login_post_request is None:
+                page.wait_for_timeout(250)
+
+            if login_post_request is None:
+                after_timeout = context.cookies()
+                selected = session_cookie_from_cookies(after_timeout, preferred_cookie_name)
+                engine = authentication_outcome_engine(
+                    login_url=login_url,
+                    login_action_url=login_action_url,
+                    post_captured=False,
+                    post_status=None,
+                    location="",
+                    current_url=page.url,
+                    session_cookie_present=bool(selected),
+                    response_body=page.content(),
+                )
+                return {
+                    "success": False,
+                    "authentication_outcome": engine["outcome"],
+                    "mode": "browser",
+                    "human_interaction_required": bool(challenge.get("detected")),
+                    "human_interaction": challenge,
+                    "post_captured": False,
+                    "login_method": login_method,
+                    "login_action_url": login_action_url,
+                    "login_status": None,
+                    "location": "",
+                    "post_login_url": page.url,
+                    "navigation_urls": navigation_urls,
+                    "url_after_login": page.url,
+                    "cookie_before": normalized_cookie_metadata(before_cookies),
+                    "cookie_after": normalized_cookie_metadata(after_timeout),
+                    "cookie_comparison": _debug_print_cookie_comparison(
+                        before_cookies, after_timeout, preferred_cookie_name
+                    ),
+                    "reason": (
+                        "Browser login selesai/timeout tetapi POST login "
+                        "yang sesuai dengan form action tidak tertangkap."
+                    ),
+                    "cookies": normalized_cookie_metadata(after_timeout),
+                    "selected_cookie": {**selected, "value": "[REDACTED]"} if selected else None,
+                    "session_value": str(selected.get("value") or "") if selected else "",
+                }
+
+            response_deadline = time.monotonic() + min(10, max(2, int(browser_wait)))
+            while time.monotonic() < response_deadline and login_post_response is None:
+                page.wait_for_timeout(100)
+
+            after_cookies = context.cookies()
+            selected = session_cookie_from_cookies(after_cookies, preferred_cookie_name)
+
+            login_status: Optional[int] = None
+            location = ""
+            if login_post_response is not None:
+                try:
+                    login_status = int(login_post_response.status)
+                except Exception:
+                    login_status = None
+                try:
+                    location = str(login_post_response.headers.get("location") or "")
+                except Exception:
+                    location = ""
+
+            try:
+                response_body = page.content()
+            except Exception:
+                response_body = ""
+
+            engine = authentication_outcome_engine(
+                login_url=login_url,
+                login_action_url=login_action_url,
+                post_captured=True,
+                post_status=login_status,
+                location=location,
+                current_url=page.url,
+                session_cookie_present=bool(selected),
+                response_body=response_body,
+            )
+
+            print()
+            print("=" * 72)
+            print(" LOGIN POST REQUEST")
+            print("=" * 72)
+            print(f"Method       : {login_post_request.method}")
+            print(f"URL          : {login_post_request.url}")
+            print("POST fields:")
+            safe_fields = _debug_safe_post_fields(post_data)
+            if safe_fields:
+                for field in safe_fields:
+                    print(f"  {field['name']} = {field['value']}")
+            else:
+                print("  [body tidak dapat diparse sebagai form-urlencoded]")
+
+            print()
+            print("=" * 72)
+            print(" LOGIN POST RESPONSE")
+            print("=" * 72)
+            if login_post_response is not None:
+                print(f"Status       : {login_status}")
+                print(f"Location     : {location or '-'}")
+            else:
+                print("Status       : [NOT CAPTURED]")
+                print("Location     : -")
+
+            print()
+            print("=" * 72)
+            print(" NAVIGATION")
+            print("=" * 72)
+            for item in navigation_urls or ["[none]"]:
+                print(f"  {item}")
+
+            comparison = _debug_print_cookie_comparison(
+                before_cookies, after_cookies, preferred_cookie_name
+            )
+            authenticated_indication = bool(engine["success"])
+            preferred_changed = bool(comparison.get("preferred_changed"))
+            potential_session_hijacking = bool(
+                authenticated_indication
+                and preferred_cookie_name
+                and not preferred_changed
+                and comparison.get("preferred_before") is not None
+                and comparison.get("preferred_after") is not None
+            )
+
+            print()
+            print("BROWSER LOGIN ASSESSMENT")
+            print("POST captured          : YES")
+            print(f"POST response          : {login_status if login_status is not None else '-'}")
+            print(f"Redirect/navigation    : {'YES' if len(navigation_urls) > 1 else 'NO'}")
+            print(f"Preferred cookie change: {'YES' if preferred_changed else 'NO'}")
+            print(f"Authentication outcome : {engine['outcome']}")
+            print(f"Post-login verification: {'PASS' if engine['success'] else 'REVIEW/FAIL'}")
+            if engine.get("authenticated_state_signals"):
+                print("Authenticated signals : " + ", ".join(engine["authenticated_state_signals"]))
+            if engine.get("failure_markers"):
+                print("Failure indicators    : " + ", ".join(engine["failure_markers"]))
+            if potential_session_hijacking:
+                print(
+                    "Potential session hijacking: "
+                    "REVIEW - session identifier tidak berubah setelah login"
+                )
+
+            return {
+                "success": authenticated_indication,
+                "authentication_outcome": engine["outcome"],
+                "mode": "browser",
+                "human_interaction_required": bool(challenge.get("detected")),
+                "human_interaction": challenge,
+                "post_captured": True,
+                "login_method": login_method,
+                "login_action_url": login_action_url,
+                "login_status": login_status,
+                "location": location,
+                "post_login_url": (
+                    urljoin(login_action_url or login_url, location)
+                    if location
+                    else str(page.url or "")
+                ),
+                "navigation_urls": navigation_urls,
+                "url_after_login": page.url,
+                "cookie_before": normalized_cookie_metadata(before_cookies),
+                "cookie_after": normalized_cookie_metadata(after_cookies),
+                "cookie_comparison": comparison,
+                "preferred_cookie_changed": preferred_changed,
+                "potential_session_hijacking": potential_session_hijacking,
+                "authentication_engine": engine,
+                "requires_review": bool(engine.get("requires_review")),
+                "reason": (
+                    "Authorized browser login completed and authenticated state verified."
+                    if authenticated_indication
+                    else f"Authentication outcome {engine.get('outcome')}: "
+                    + "; ".join(engine.get("reasons") or [])
+                ),
+                "cookies": normalized_cookie_metadata(after_cookies),
+                "selected_cookie": {**selected, "value": "[REDACTED]"} if selected else None,
+                "session_value": str(selected.get("value") or "") if selected else "",
+            }
+        finally:
+            browser.close()
+
+
 def debug_login_browser(
     login_url: str,
     username: str,
@@ -2228,19 +1707,6 @@ def debug_login_browser(
     timeout: int,
     browser_wait: int,
 ) -> dict[str, Any]:
-    """
-    Explicit interactive debug mode.
-
-    Important:
-      - Opens the real login page in a visible browser.
-      - Captures and displays the initial cookie/session state.
-      - Fills the authorized username/password automatically.
-      - NEVER clicks the login button automatically.
-      - Waits for the user to perform human interaction and click Login.
-      - Captures the actual POST request and response/redirect.
-      - Captures and displays cookie/session state after the POST.
-      - Does not save a session record or debug cookie values to any artifact.
-    """
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -2252,8 +1718,8 @@ def debug_login_browser(
     wait_seconds = max(30, int(browser_wait))
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
+        browser = _launch_browser(playwright, headless=False)
+        context = browser.new_context(no_viewport=True)
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
 
@@ -2266,21 +1732,9 @@ def debug_login_browser(
         def on_request(request: Any) -> None:
             nonlocal login_post_request, post_data
             try:
-                if request.method.upper() != "POST":
+                if request.method.upper() != "POST" or login_post_request is not None:
                     return
-
-                if login_post_request is not None:
-                    return
-
-                request_url = str(request.url)
-                normalized_request = request_url.rstrip("/")
-                normalized_action = login_action_url.rstrip("/")
-
-                # The application login form may POST to a different endpoint
-                # than /login (for Bangsaku this is /loginuser). Match the
-                # actual form action discovered from the rendered page instead
-                # of assuming the GET login URL is also the POST endpoint.
-                if normalized_action and normalized_request == normalized_action:
+                if login_action_url and str(request.url).rstrip("/") == login_action_url.rstrip("/"):
                     login_post_request = request
                     try:
                         post_data = request.post_data or ""
@@ -2292,11 +1746,7 @@ def debug_login_browser(
         def on_response(response: Any) -> None:
             nonlocal login_post_response
             try:
-                request = response.request
-                if (
-                    login_post_request is not None
-                    and request is login_post_request
-                ):
+                if login_post_request is not None and response.request is login_post_request:
                     login_post_response = response
             except Exception:
                 return
@@ -2305,9 +1755,7 @@ def debug_login_browser(
             try:
                 if frame == page.main_frame:
                     current = str(frame.url)
-                    if current and (
-                        not navigation_urls or navigation_urls[-1] != current
-                    ):
+                    if current and (not navigation_urls or navigation_urls[-1] != current):
                         navigation_urls.append(current)
             except Exception:
                 return
@@ -2327,20 +1775,13 @@ def debug_login_browser(
             print("[INFO] Username/password hanya diisi otomatis.")
             print()
 
-            page.goto(
-                login_url,
-                wait_until="domcontentloaded",
-                timeout=timeout_ms,
-            )
+            page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
             navigation_urls.append(page.url)
 
             page_html = page.content()
             before_cookies = context.cookies()
             challenge = html_human_interaction_info(page_html)
 
-            # Discover the actual POST target from the rendered login form.
-            # This is intentionally done before the user clicks Login so the
-            # request listener can capture the real authentication POST.
             try:
                 debug_form = parse_login_form(page_html, page.url)
                 login_action_url = str(debug_form.get("action") or "").strip()
@@ -2355,21 +1796,13 @@ def debug_login_browser(
             print(f"[STEP] Login POST URL  : {login_action_url or '-'}")
             print(f"[STEP] HTTP challenge  : {challenge.get('classification')}")
             if challenge.get("markers"):
-                print(
-                    "[INFO] Challenge markers: "
-                    + ", ".join(str(x) for x in challenge["markers"])
-                )
+                print("[INFO] Challenge markers: " + ", ".join(str(x) for x in challenge["markers"]))
 
-            _debug_print_cookies(
-                " COOKIE / SESSION BEFORE LOGIN",
-                before_cookies,
-            )
+            _debug_print_cookies(" COOKIE / SESSION BEFORE LOGIN", before_cookies)
 
             password_locator = page.locator('input[type="password"]').first
             if password_locator.count() == 0:
-                raise SessionError(
-                    "Browser debug: input password tidak ditemukan."
-                )
+                raise SessionError("Browser debug: input password tidak ditemukan.")
 
             username_locator = None
             for selector in (
@@ -2386,9 +1819,7 @@ def debug_login_browser(
                     break
 
             if username_locator is None:
-                raise SessionError(
-                    "Browser debug: input username/email tidak ditemukan."
-                )
+                raise SessionError("Browser debug: input username/email tidak ditemukan.")
 
             username_locator.fill(username)
             password_locator.fill(password)
@@ -2402,40 +1833,26 @@ def debug_login_browser(
             print("         2. Klik tombol Login.")
             print("         3. Jangan tutup browser sebelum hasil POST tampil.")
             print()
-            print(
-                f"[INFO] Menunggu POST login maksimal {wait_seconds} detik..."
-            )
+            print(f"[INFO] Menunggu POST login maksimal {wait_seconds} detik...")
 
-            deadline = __import__("time").monotonic() + wait_seconds
-            while (
-                __import__("time").monotonic() < deadline
-                and login_post_request is None
-            ):
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline and login_post_request is None:
                 page.wait_for_timeout(250)
 
             if login_post_request is None:
                 after_timeout = context.cookies()
                 print()
                 print("[WARN] POST login belum tertangkap.")
-                print("[INFO] Kemungkinan Anda belum klik Login atau login form")
-                print("       menggunakan endpoint/request yang berbeda.")
-                _debug_print_cookies(
-                    " COOKIE / SESSION AT TIMEOUT",
-                    after_timeout,
-                )
+                _debug_print_cookies(" COOKIE / SESSION AT TIMEOUT", after_timeout)
                 comparison = _debug_print_cookie_comparison(
-                    before_cookies,
-                    after_timeout,
-                    preferred_cookie_name,
+                    before_cookies, after_timeout, preferred_cookie_name
                 )
                 return {
                     "success": False,
                     "mode": "debug-browser",
                     "debug_only": True,
                     "post_captured": False,
-                    "human_interaction_required": bool(
-                        challenge.get("detected")
-                    ),
+                    "human_interaction_required": bool(challenge.get("detected")),
                     "cookie_before": before_cookies,
                     "cookie_after": after_timeout,
                     "cookie_comparison": comparison,
@@ -2448,46 +1865,18 @@ def debug_login_browser(
             print("=" * 72)
             print(f"Method       : {login_post_request.method}")
             print(f"URL          : {login_post_request.url}")
-            print(
-                f"Resource type: "
-                f"{getattr(login_post_request, 'resource_type', 'unknown')}"
-            )
+            print(f"Resource type: {getattr(login_post_request, 'resource_type', 'unknown')}")
 
-            request_headers = {}
-            try:
-                for key, value in login_post_request.all_headers().items():
-                    lower = key.lower()
-                    if lower in {
-                        "cookie",
-                        "authorization",
-                        "proxy-authorization",
-                    }:
-                        request_headers[key] = "[REDACTED]"
-                    else:
-                        request_headers[key] = str(value)
-            except Exception:
-                request_headers = {}
-
-            if request_headers:
-                print("Headers:")
-                for key, value in sorted(request_headers.items()):
-                    print(f"  {key}: {value}")
-
-            print("POST fields:")
             safe_fields = _debug_safe_post_fields(post_data)
+            print("POST fields:")
             if safe_fields:
                 for field in safe_fields:
                     print(f"  {field['name']} = {field['value']}")
             else:
                 print("  [body tidak dapat diparse sebagai form-urlencoded]")
 
-            response_deadline = __import__("time").monotonic() + max(
-                10, min(wait_seconds, 30)
-            )
-            while (
-                login_post_response is None
-                and __import__("time").monotonic() < response_deadline
-            ):
+            response_deadline = time.monotonic() + max(10, min(wait_seconds, 30))
+            while login_post_response is None and time.monotonic() < response_deadline:
                 page.wait_for_timeout(100)
 
             if login_post_response is not None:
@@ -2498,15 +1887,11 @@ def debug_login_browser(
                 print(f"Status       : {login_post_response.status}")
                 print(f"Status text  : {login_post_response.status_text}")
                 print(f"Response URL : {login_post_response.url}")
-                location = login_post_response.headers.get("location", "")
-                print(f"Location     : {location or '-'}")
+                print(f"Location     : {login_post_response.headers.get('location', '') or '-'}")
             else:
-                print()
-                print("[WARN] Response untuk POST login belum tertangkap.")
+                print("\n[WARN] Response untuk POST login belum tertangkap.")
 
-            # Allow redirect/navigation and Set-Cookie processing to settle.
             page.wait_for_timeout(1500)
-
             after_cookies = context.cookies()
 
             print()
@@ -2514,35 +1899,21 @@ def debug_login_browser(
             print(" NAVIGATION AFTER LOGIN POST")
             print("=" * 72)
             print(f"Current URL   : {page.url}")
-            if navigation_urls:
-                for index, url in enumerate(navigation_urls, start=1):
-                    print(f"{index:02d}. {url}")
-            else:
-                print("(tidak ada navigation event tambahan)")
+            for index, url in enumerate(navigation_urls, start=1):
+                print(f"{index:02d}. {url}")
 
-            _debug_print_cookies(
-                " COOKIE / SESSION AFTER LOGIN",
-                after_cookies,
-            )
-
+            _debug_print_cookies(" COOKIE / SESSION AFTER LOGIN", after_cookies)
             comparison = _debug_print_cookie_comparison(
-                before_cookies,
-                after_cookies,
-                preferred_cookie_name,
+                before_cookies, after_cookies, preferred_cookie_name
             )
 
-            post_status = (
-                login_post_response.status
-                if login_post_response is not None
-                else None
-            )
+            post_status = login_post_response.status if login_post_response is not None else None
             location = (
                 login_post_response.headers.get("location", "")
                 if login_post_response is not None
                 else ""
             )
 
-            debug_body = ""
             try:
                 debug_body = page.content()
             except Exception:
@@ -2556,22 +1927,11 @@ def debug_login_browser(
                 location=location,
                 current_url=page.url,
                 session_cookie_present=bool(
-                    session_cookie_from_cookies(
-                        after_cookies,
-                        preferred_cookie_name,
-                    )
+                    session_cookie_from_cookies(after_cookies, preferred_cookie_name)
                 ),
                 response_body=debug_body,
             )
             apparent_success = bool(debug_engine["success"])
-            redirect_away_from_login = bool(
-                debug_engine["redirect_away_from_login"]
-            )
-
-            # A session identifier that remains identical across the
-            # authentication boundary is not, by itself, proof of session
-            # hijacking or session fixation.  It is, however, a material
-            # condition that warrants controlled session-replay testing.
             potential_session_hijacking = bool(
                 apparent_success
                 and comparison["preferred_name"]
@@ -2584,33 +1944,20 @@ def debug_login_browser(
             print("=" * 72)
             print(" DEBUG LOGIN ASSESSMENT")
             print("=" * 72)
-            print(f"POST captured          : YES")
+            print("POST captured          : YES")
             print(f"POST response          : {post_status or 'unknown'}")
             print(
                 "Redirect/navigation    : "
-                + ("YES" if redirect_away_from_login or location else "NO")
+                + ("YES" if debug_engine["redirect_away_from_login"] or location else "NO")
             )
             print(
                 "Preferred cookie change: "
-                + (
-                    "YES"
-                    if comparison["preferred_changed"]
-                    else "NO"
-                )
+                + ("YES" if comparison["preferred_changed"] else "NO")
             )
-            print(
-                "Authentication outcome : "
-                + str(debug_engine["outcome"])
-            )
-            print(
-                "Post-login verification: "
-                + ("PASS" if debug_engine["success"] else "FAIL/REVIEW")
-            )
+            print(f"Authentication outcome : {debug_engine['outcome']}")
+            print(f"Post-login verification: {'PASS' if debug_engine['success'] else 'FAIL/REVIEW'}")
             if debug_engine.get("failure_markers"):
-                print(
-                    "Failure indicators      : "
-                    + ", ".join(debug_engine["failure_markers"])
-                )
+                print("Failure indicators      : " + ", ".join(debug_engine["failure_markers"]))
             print(
                 "Potential session hijacking: "
                 + (
@@ -2618,26 +1965,6 @@ def debug_login_browser(
                     if potential_session_hijacking
                     else "NOT OBSERVED"
                 )
-            )
-            if potential_session_hijacking:
-                print(
-                    "[REVIEW] Session/cookie yang sama sebelum dan sesudah "
-                    "authentication berpotensi dapat direplay jika diperoleh "
-                    "oleh pihak lain. Lakukan controlled session-replay test "
-                    "untuk mengonfirmasi; ini BUKAN finding otomatis."
-                )
-            print()
-            print(
-                "[INFO] POST ditangkap berdasarkan action form login yang dirender "
-                "oleh aplikasi; bukan asumsi endpoint /login."
-            )
-            print(
-                "[INFO] Authentication outcome berasal dari outcome engine "
-                "multi-signal; mode debug tidak membuat session record."
-            )
-            print(
-                "[INFO] Tidak ada session yang disimpan ke session.yaml "
-                "dalam mode --debug-login."
             )
 
             return {
@@ -2659,11 +1986,7 @@ def debug_login_browser(
                     "post_fields": safe_fields,
                     "status": post_status,
                     "location": location,
-                    "response_url": (
-                        login_post_response.url
-                        if login_post_response is not None
-                        else ""
-                    ),
+                    "response_url": login_post_response.url if login_post_response is not None else "",
                 },
                 "navigation": navigation_urls,
                 "current_url": page.url,
@@ -2671,15 +1994,10 @@ def debug_login_browser(
                 "cookie_after": after_cookies,
                 "cookie_comparison": comparison,
                 "reason": (
-                    "Authentication outcome SUCCESS dan post-login state "
-                    "terverifikasi."
+                    "Authentication outcome SUCCESS dan post-login state terverifikasi."
                     if apparent_success
-                    else (
-                        "Authentication outcome "
-                        + str(debug_engine.get("outcome"))
-                        + ": "
-                        + "; ".join(debug_engine.get("reasons") or [])
-                    )
+                    else f"Authentication outcome {debug_engine.get('outcome')}: "
+                    + "; ".join(debug_engine.get("reasons") or [])
                 ),
             }
         finally:
@@ -2694,9 +2012,7 @@ def capture_authorized_session(
     timeout: int,
     browser_wait: int,
 ) -> dict[str, Any]:
-    """HTTP-first authentication; visible browser only when human interaction is required."""
     login_url = login_url_from_target(base_url)
-
     print(f"[STEP] Login URL        : {login_url}")
     print("[STEP] Authentication  : HTTP automatic-first")
 
@@ -2709,10 +2025,7 @@ def capture_authorized_session(
     )
 
     if result.get("success"):
-        print(
-            "[PASS] Login otomatis berhasil; "
-            "authentication outcome = SUCCESS."
-        )
+        print("[PASS] Login otomatis berhasil; authentication outcome = SUCCESS.")
         return result
 
     if result.get("human_interaction_required"):
@@ -2750,11 +2063,7 @@ def record_authentication_state(
     if reason:
         assessment = data.setdefault("assessment", {})
         existing = str(assessment.get("note") or "").strip()
-        assessment["note"] = (
-            f"{existing} {reason}".strip()
-            if existing
-            else reason
-        )
+        assessment["note"] = f"{existing} {reason}".strip() if existing else reason
 
 
 # ---------------------------------------------------------------------------
@@ -2769,25 +2078,16 @@ def cmd_version(_: argparse.Namespace) -> int:
         "Method   : authentication outcome engine + authorized session + "
         "cookie/security attribute + bounded reuse/invalidation/replay assessment"
     )
-    print(
-        "Storage  : encrypted session value using project Fernet key"
-    )
-    print(
-        "Mode     : HTTP automatic-first; Playwright browser when human interaction is required"
-    )
-    print(
-        "Debug    : --debug-login traces POST/redirect/cookie before-after without saving"
-    )
-    print(
-        "CVE      : secondary correlation only; version match != vulnerability"
-    )
+    print("Storage  : encrypted session value using project Fernet key")
+    print("Mode     : HTTP automatic-first; Playwright browser when human interaction is required")
+    print("Debug    : --debug-login traces POST/redirect/cookie before-after without saving")
+    print("CVE      : secondary correlation only; version match != vulnerability")
     return 0
 
 
 def cmd_init(_: argparse.Namespace) -> int:
     context = active_context()
     verify_encryption_key()
-
     hostname, base_url = target_from_context()
 
     path = session_file()
@@ -2795,12 +2095,7 @@ def cmd_init(_: argparse.Namespace) -> int:
         data = load_artifact()
         ensure_project_match(data)
 
-        # Non-destructive schema-compatible refresh for an existing artifact.
-        # This keeps existing sessions intact while bringing tool metadata and
-        # newly introduced authentication status fields to the current script.
         data.setdefault("tool", {})["version"] = SCRIPT_VERSION
-        # Keep the canonical toolchain synchronized for existing artifacts.
-        # This is non-destructive and does not alter stored session records.
         toolchain = data.setdefault("toolchain", {})
         mandatory = toolchain.setdefault("mandatory", [])
         if "preparation.account" in mandatory:
@@ -2810,58 +2105,40 @@ def cmd_init(_: argparse.Namespace) -> int:
         if "accounts.yaml" not in mandatory:
             mandatory.append("accounts.yaml")
 
-        source_status = data.setdefault("source_status", {})
-        source_status.setdefault("authentication", "not-tested")
+        data.setdefault("source_status", {}).setdefault("authentication", "not-tested")
         summary = data.setdefault("summary", {})
         summary.setdefault("authentication_attempted", False)
         summary.setdefault("authentication_mode", "not-tested")
         summary.setdefault("human_interaction_required", False)
         summary.setdefault("valid_credentials_available", None)
         summary.setdefault("replay_tested", 0)
-
-        results = data.setdefault("results", {})
-        results.setdefault("replay", [])
-
-        methodology = data.setdefault("methodology", {})
-        methodology.setdefault("controlled_session_replay", True)
+        data.setdefault("results", {}).setdefault("replay", [])
+        data.setdefault("methodology", {}).setdefault("controlled_session_replay", True)
 
         save_artifact(data)
-
         print("[PASS] Authentication Session Management sudah diinisialisasi.")
         print(f"PROJECT : {context.project_id}")
         print(f"TARGET  : {hostname}")
         print(f"FILE    : {path}")
         return 0
 
+    scope_data = load_scope_baseline()
+    scope = scope_data.get("scope") or {}
+    first_in_scope = (scope.get("in_scope") or [{}])[0]
+
     data = canonical_empty_artifact(context)
     data["target"].update({
         "hostname": hostname,
         "url": base_url,
-        "environment": str(
-            (load_scope_baseline().get("scope") or {}).get(
-                "environment", ""
-            )
-        ),
-        "assessment_type": str(
-            (load_scope_baseline().get("scope") or {}).get(
-                "assessment_type", ""
-            )
-        ),
-        "scope_id": str(
-            ((load_scope_baseline().get("scope") or {}).get("in_scope") or [{}])[0].get(
-                "scope_id", ""
-            )
-            if isinstance(
-                ((load_scope_baseline().get("scope") or {}).get("in_scope") or [{}])[0],
-                dict,
-            )
-            else ""
-        ),
+        "environment": str(scope.get("environment", "")),
+        "assessment_type": str(scope.get("assessment_type", "")),
+        "scope_id": str(first_in_scope.get("scope_id", "")) if isinstance(first_in_scope, dict) else "",
     })
     data["source_status"] = {
         "scope": "completed",
         "account": "not-tested",
         "encryption_key": "completed",
+        "authentication": "not-tested",
     }
     save_artifact(data)
 
@@ -2872,13 +2149,10 @@ def cmd_init(_: argparse.Namespace) -> int:
     return 0
 
 
-def discover_session_cookie_names(base_url: str, timeout: int = DEFAULT_TIMEOUT) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Discover cookie names from an in-scope unauthenticated HTTP response.
-
-    This is discovery only: it never authenticates, never bypasses a challenge,
-    and never logs cookie values. A CSRF/remember/tracking cookie is not treated
-    as an authenticated session merely because it is present.
-    """
+def discover_session_cookie_names(
+    base_url: str,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     response_meta: dict[str, Any] = {
         "url": base_url,
         "method": "GET",
@@ -2886,31 +2160,21 @@ def discover_session_cookie_names(base_url: str, timeout: int = DEFAULT_TIMEOUT)
         "human_interaction_required": False,
         "cookies": [],
     }
-
     try:
-        response = requests.get(
-            base_url,
-            timeout=timeout,
-            allow_redirects=False,
-        )
+        response = requests.get(base_url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
-        raise SessionError(
-            f"Auto discovery session cookie gagal: {exc}"
-        ) from exc
+        raise SessionError(f"Auto discovery session cookie gagal: {exc}") from exc
 
     response_meta["status_code"] = response.status_code
     response_meta["headers"] = safe_headers(response)
     response_meta["body"] = response_body_info(response)
-
     cookies = cookie_attributes_from_response(response)
     response_meta["cookies"] = cookies
 
-    csrf_tokens = (
-        "csrf", "xsrf", "csrf_token", "csrf-cookie", "token"
-    )
+    csrf_tokens = ("csrf", "xsrf", "csrf_token", "csrf-cookie", "token")
     non_session_names = (
         "remember", "tracking", "analytics", "cookieconsent",
-        "consent", "locale", "language", "theme"
+        "consent", "locale", "language", "theme",
     )
 
     candidates: list[dict[str, Any]] = []
@@ -2928,7 +2192,7 @@ def discover_session_cookie_names(base_url: str, timeout: int = DEFAULT_TIMEOUT)
         if any(token in lower for token in non_session_names):
             score -= 50
             reasons.append("non-session-like")
-        if lower in {"phpsessid", "laravel_session", "ci_session", "session", "sid", "jsessionid"}:
+        if lower in KNOWN_SESSION_COOKIE_NAMES:
             score += 100
             reasons.append("known-session-name")
         if "session" in lower:
@@ -2947,9 +2211,7 @@ def discover_session_cookie_names(base_url: str, timeout: int = DEFAULT_TIMEOUT)
         candidate = dict(item)
         candidate["score"] = score
         candidate["reasons"] = reasons
-        candidate["classification"] = (
-            "session-candidate" if score > 0 else "non-session-cookie"
-        )
+        candidate["classification"] = "session-candidate" if score > 0 else "non-session-cookie"
         candidates.append(candidate)
 
     candidates.sort(key=lambda x: (x.get("score", -999), x.get("name", "")), reverse=True)
@@ -2983,13 +2245,10 @@ def cmd_add(args: argparse.Namespace) -> int:
     print(f"Type       : {session_type}")
     print()
 
-    # If no valid credentials are available, do not fabricate a session and do
-    # not fail the checklist artifact. The assessment remains not-tested.
     try:
         username, password = get_authorized_credentials(account_id)
         credentials_available = True
     except SessionError as exc:
-        credentials_available = False
         record_authentication_state(
             data,
             attempted=False,
@@ -2998,8 +2257,7 @@ def cmd_add(args: argparse.Namespace) -> int:
             credentials_available=False,
             reason=(
                 "Valid username/password tidak tersedia untuk test account. "
-                "Authenticated session acquisition tidak dilakukan; "
-                "assessment tetap not-tested."
+                "Authenticated session acquisition tidak dilakukan; assessment tetap not-tested."
             ),
         )
         data["source_status"]["account"] = "not-available"
@@ -3015,36 +2273,24 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"FILE     : {session_file()}")
         return 0
 
-    # Explicit interactive debug mode:
-    # - does not perform automatic HTTP POST;
-    # - does not click Login;
-    # - fills the authorized credentials;
-    # - waits for the human to complete challenge/click Login;
-    # - captures the actual POST, response, navigation and cookie changes;
-    # - never persists the debug session value to session.yaml/evidence.
-    if args.debug_login:
-        preferred_name = name
-        if not preferred_name and session_type == "cookie":
-            candidates, _ = discover_session_cookie_names(
-                base_url,
-                args.timeout,
+    preferred_name = name
+    if not preferred_name and session_type == "cookie":
+        candidates, _ = discover_session_cookie_names(base_url, args.timeout)
+        session_candidates = [
+            item for item in candidates if item.get("classification") == "session-candidate"
+        ]
+        if session_candidates:
+            preferred_name = str(session_candidates[0].get("name") or "")
+            print(f"[PASS] Auto discovery menemukan kandidat session cookie: {preferred_name}")
+        elif not args.debug_login:
+            print(
+                "[INFO] Belum ada session cookie pada GET awal; "
+                "nama cookie akan dideteksi setelah authentication."
             )
-            session_candidates = [
-                item
-                for item in candidates
-                if item.get("classification") == "session-candidate"
-            ]
-            if session_candidates:
-                preferred_name = str(
-                    session_candidates[0].get("name") or ""
-                )
-                print(
-                    f"[PASS] Auto discovery menemukan kandidat session cookie: "
-                    f"{preferred_name}"
-                )
 
+    if args.debug_login:
         try:
-            debug_result = debug_login_browser(
+            debug_login_browser(
                 login_url=login_url_from_target(base_url),
                 username=username,
                 password=password,
@@ -3062,28 +2308,6 @@ def cmd_add(args: argparse.Namespace) -> int:
         print("[INFO] session.yaml tidak diubah oleh mode --debug-login.")
         return 0
 
-    preferred_name = name
-    if not preferred_name and session_type == "cookie":
-        candidates, discovery_meta = discover_session_cookie_names(
-            base_url,
-            args.timeout,
-        )
-        session_candidates = [
-            item for item in candidates
-            if item.get("classification") == "session-candidate"
-        ]
-        if session_candidates:
-            preferred_name = str(session_candidates[0].get("name") or "")
-            print(
-                f"[PASS] Auto discovery menemukan kandidat session cookie: "
-                f"{preferred_name}"
-            )
-        else:
-            print(
-                "[INFO] Belum ada session cookie pada GET awal; "
-                "nama cookie akan dideteksi setelah authentication."
-            )
-
     result = capture_authorized_session(
         base_url=base_url,
         username=username,
@@ -3092,8 +2316,6 @@ def cmd_add(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         browser_wait=args.browser_wait,
     )
-
-    # Never retain credential plaintext beyond this point.
     username = ""
     password = ""
 
@@ -3120,8 +2342,7 @@ def cmd_add(args: argparse.Namespace) -> int:
             "finding": False,
             "requires_review": requires_review,
             "note": (
-                f"Authentication outcome: {outcome}. "
-                "Authenticated session tidak disimpan. "
+                f"Authentication outcome: {outcome}. Authenticated session tidak disimpan. "
                 "Ini bukan bukti authentication/session vulnerability."
             ),
         }
@@ -3130,14 +2351,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         save_artifact(data)
 
         print("[WARN] Authenticated session belum berhasil diperoleh.")
-        print(
-            "Authentication outcome : "
-            + str(
-                result.get("authentication_outcome")
-                or (result.get("authentication_engine") or {}).get("outcome")
-                or AUTH_OUTCOME_UNCONFIRMED
-            )
-        )
+        print(f"Authentication outcome : {outcome}")
         print(f"[INFO] Reason   : {result.get('reason', '-')}")
         print("[INFO] Session record tidak dibuat.")
         print(f"FILE       : {session_file()}")
@@ -3157,9 +2371,6 @@ def cmd_add(args: argparse.Namespace) -> int:
             )
         name = detected_name
     else:
-        # Header mode remains supported as an explicit/manual mode. Browser/HTTP
-        # capture is cookie-oriented because authenticated web sessions are
-        # normally represented by cookies.
         raise SessionError(
             "Automatic/browser session capture saat ini menghasilkan cookie. "
             "Gunakan --type cookie untuk authenticated web session."
@@ -3169,49 +2380,30 @@ def cmd_add(args: argparse.Namespace) -> int:
     session_value = ""
 
     session_id = next_session_id(records)
-    auth: dict[str, Any] = {
-        "type": "cookie",
-        "name": name,
-        "value_encrypted": encrypted,
-        "path": str(selected.get("path") or args.path or "/"),
-        "domain": str(selected.get("domain") or args.domain or hostname),
-        "secure": bool(selected.get("secure")),
-        "httponly": bool(
-            selected.get("httpOnly", selected.get("httponly", False))
-        ),
-        "samesite": selected.get("sameSite", selected.get("samesite")),
-    }
-
     record = {
         "session_id": session_id,
         "account_id": account_id,
         "status": "active",
-        "target": {
-            "hostname": hostname,
-            "url": base_url,
-        },
+        "target": {"hostname": hostname, "url": base_url},
         "authentication": {
-            **auth,
+            "type": "cookie",
+            "name": name,
+            "value_encrypted": encrypted,
+            "path": str(selected.get("path") or args.path or "/"),
+            "domain": str(selected.get("domain") or args.domain or hostname),
+            "secure": bool(selected.get("secure")),
+            "httponly": bool(selected.get("httpOnly", selected.get("httponly", False))),
+            "samesite": selected.get("sameSite", selected.get("samesite")),
             "outcome": str(
                 result.get("authentication_outcome")
                 or (result.get("authentication_engine") or {}).get("outcome")
                 or AUTH_OUTCOME_SUCCESS
             ),
-            "post_login_url": str(
-                result.get("post_login_url")
-                or result.get("url_after_login")
-                or ""
-            ),
+            "post_login_url": str(result.get("post_login_url") or result.get("url_after_login") or ""),
         },
         "source": {
-            "method": (
-                "authorized-browser"
-                if result.get("mode") == "browser"
-                else "authorized-automation"
-            ),
-            "human_interaction": bool(
-                result.get("human_interaction_required")
-            ),
+            "method": "authorized-browser" if result.get("mode") == "browser" else "authorized-automation",
+            "human_interaction": bool(result.get("human_interaction_required")),
             "discovery": {
                 "mode": str(result.get("mode") or "unknown"),
                 "selected_name": name,
@@ -3228,13 +2420,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     data["source_status"]["account"] = "completed"
     data["source_status"]["encryption_key"] = "completed"
     data["checklist"]["status"] = "completed"
-    potential_session_hijacking = bool(
-        result.get("potential_session_hijacking")
-    )
-    requires_review = bool(
-        result.get("requires_review")
-        or potential_session_hijacking
-    )
+    potential_session_hijacking = bool(result.get("potential_session_hijacking"))
+    requires_review = bool(result.get("requires_review") or potential_session_hijacking)
 
     data["assessment"] = {
         "result": "review" if requires_review else "pass",
@@ -3258,14 +2445,11 @@ def cmd_add(args: argparse.Namespace) -> int:
 
     print()
     print(f"[PASS] Session {session_id} berhasil ditangkap dan disimpan.")
-    print(f"TYPE     : cookie")
+    print("TYPE     : cookie")
     print(f"NAME     : {name}")
     print("VALUE    : [ENCRYPTED]")
     print(f"MODE     : {result.get('mode', '-')}")
-    print(
-        "HUMAN    : "
-        f"{bool(result.get('human_interaction_required'))}"
-    )
+    print(f"HUMAN    : {bool(result.get('human_interaction_required'))}")
     print(f"FILE     : {session_file()}")
     return 0
 
@@ -3273,7 +2457,6 @@ def cmd_add(args: argparse.Namespace) -> int:
 def cmd_list(_: argparse.Namespace) -> int:
     data = load_artifact()
     ensure_project_match(data)
-
     records = session_records(data)
 
     print("=" * 72)
@@ -3296,16 +2479,13 @@ def cmd_list(_: argparse.Namespace) -> int:
             f"{auth.get('name', '-'):20} "
             f"{record.get('status', '-')}"
         )
-
     return 0
 
 
 def cmd_show(args: argparse.Namespace) -> int:
     data = load_artifact()
     ensure_project_match(data)
-    record = find_session(data, args.session_id)
-
-    public = public_session_record(record)
+    public = public_session_record(find_session(data, args.session_id))
 
     print("=" * 72)
     print(" Authentication Session")
@@ -3316,11 +2496,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     print()
     print("Authentication:")
     for key, value in (public.get("authentication") or {}).items():
-        if key == "value_encrypted":
-            print(f"  {key:16}: [ENCRYPTED]")
-        else:
-            print(f"  {key:16}: {value}")
-
+        print(f"  {key:16}: {'[ENCRYPTED]' if key == 'value_encrypted' else value}")
     print()
     print(f"Created    : {public.get('created_at', '-')}")
     print(f"Updated    : {public.get('updated_at', '-')}")
@@ -3331,14 +2507,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     data = load_artifact()
     ensure_project_match(data)
     record = find_session(data, args.session_id)
-
     target_url = validate_target_url(args.url)
-
-    hostname = str(
-        (record.get("target") or {}).get("hostname")
-        or urlparse(target_url).hostname
-        or ""
-    )
+    hostname = str((record.get("target") or {}).get("hostname") or urlparse(target_url).hostname or "")
 
     print("[STEP] Session Management analysis...")
     print(f"PROJECT : {active_context().project_id}")
@@ -3347,25 +2517,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     print(f"TARGET  : {target_url}")
     print()
 
-    auth = record.get("authentication") or {}
-    if not auth.get("value_encrypted"):
+    if not (record.get("authentication") or {}).get("value_encrypted"):
         raise SessionError("Session value terenkripsi belum tersedia.")
 
     session = build_cookie_session(record)
-
     try:
-        response = session.get(
-            target_url,
-            timeout=args.timeout,
-            allow_redirects=False,
-        )
+        response = session.get(target_url, timeout=args.timeout, allow_redirects=False)
     except requests.RequestException as exc:
-        raise SessionError(
-            f"Authenticated session request gagal: {exc}"
-        ) from exc
+        raise SessionError(f"Authenticated session request gagal: {exc}") from exc
 
     body = response_body_info(response)
-
     reuse_result = {
         "session_id": record.get("session_id"),
         "account_id": record.get("account_id"),
@@ -3378,9 +2539,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "session_value_logged": False,
         "timestamp": utc_now(),
     }
-
-    # Cookie attributes are observed from a fresh response as well as
-    # metadata captured by add/capture workflows.
     cookie_results = cookie_attributes_from_response(response)
 
     data["results"]["sessions_selected"] = 1
@@ -3388,12 +2546,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     data["results"]["cookie_security"] = cookie_results
     data["summary"]["sessions_selected"] = 1
     data["summary"]["reuse_tested"] = 1
-    data["summary"]["authenticated_access_observed"] = (
-        1 if reuse_result["authenticated_indication"] else 0
-    )
+    data["summary"]["authenticated_access_observed"] = 1 if reuse_result["authenticated_indication"] else 0
     data["summary"]["requires_review"] = False
     data["summary"]["finding"] = False
-
     data["assessment"] = {
         "result": "pass" if reuse_result["authenticated_indication"] else "not-authenticated",
         "finding": False,
@@ -3404,35 +2559,31 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             "authorization controls are correct."
         ),
     }
-
     data["target"]["hostname"] = hostname
     data["target"]["url"] = target_url
     data["checklist"]["status"] = "completed"
 
-    evidence = {
-        "schema_version": SCHEMA_VERSION,
-        "project_id": active_context().project_id,
-        "checklist": CHECKLIST_ID,
-        "generated_at": utc_now(),
-        "session_reuse": reuse_result,
-        "cookie_security": cookie_results,
-        "errors": [],
-    }
-
-    save_json(evidence_file(), evidence)
+    save_json(
+        evidence_file(),
+        {
+            "schema_version": SCHEMA_VERSION,
+            "project_id": active_context().project_id,
+            "checklist": CHECKLIST_ID,
+            "generated_at": utc_now(),
+            "session_reuse": reuse_result,
+            "cookie_security": cookie_results,
+            "errors": [],
+        },
+    )
     save_artifact(data)
 
     print("[PASS] Session Management analysis completed.")
     print(f"STATUS          : {response.status_code}")
-    print(
-        "AUTHENTICATED   : "
-        f"{reuse_result['authenticated_indication']}"
-    )
+    print(f"AUTHENTICATED   : {reuse_result['authenticated_indication']}")
     print("SESSION LOGGED  : False")
     print(f"FILE            : {session_file()}")
     print(f"EVIDENCE        : {evidence_file()}")
     return 0
-
 
 
 # ---------------------------------------------------------------------------
@@ -3446,24 +2597,12 @@ REPLAY_RESULT_ERROR = "ERROR"
 
 REPLAY_LOGIN_PATHS = {"/login", "/loginuser", "/signin", "/sign-in"}
 REPLAY_AUTHENTICATED_MARKERS = (
-    "logout",
-    "log out",
-    "sign out",
-    "signout",
-    "dashboard",
-    "my account",
-    "profile",
-    "welcome",
+    "logout", "log out", "sign out", "signout",
+    "dashboard", "my account", "profile", "welcome",
 )
 REPLAY_FAILURE_MARKERS = (
-    "invalid username",
-    "invalid password",
-    "invalid credentials",
-    "login failed",
-    "login gagal",
-    "unauthorized",
-    "please login",
-    "please log in",
+    "invalid username", "invalid password", "invalid credentials",
+    "login failed", "login gagal", "unauthorized", "please login", "please log in",
 )
 
 
@@ -3472,41 +2611,20 @@ def replay_authenticated_state(
     response: requests.Response,
     target_url: str,
 ) -> dict[str, Any]:
-    """Classify whether a replay response demonstrates authenticated state.
-
-    HTTP 200 alone is never considered sufficient evidence. A redirect to a
-    login endpoint or a visible login form rejects the replay. A non-login
-    response containing authenticated-state markers is confirmed. Ambiguous
-    responses remain REVIEW.
-    """
     body = response.text[:DEFAULT_MAX_BODY_BYTES]
     normalized_body = re.sub(r"\s+", " ", body.lower())
 
     final_url = str(response.url or target_url)
     location = str(response.headers.get("Location") or "")
-    resolved_location = urljoin(final_url, location) if location else ""
-    destination = resolved_location or final_url
+    destination = urljoin(final_url, location) if location else final_url
     destination_path = _normalized_path(destination)
 
-    login_redirect = (
-        destination_path in REPLAY_LOGIN_PATHS
-        or any(
-            destination_path.startswith(path.rstrip("/") + "/")
-            for path in REPLAY_LOGIN_PATHS
-        )
+    login_redirect = destination_path in REPLAY_LOGIN_PATHS or any(
+        destination_path.startswith(path.rstrip("/") + "/") for path in REPLAY_LOGIN_PATHS
     )
-
     login_form_present = _body_has_login_form(body)
-    failure_markers = [
-        marker
-        for marker in REPLAY_FAILURE_MARKERS
-        if marker in normalized_body
-    ]
-    authenticated_markers = [
-        marker
-        for marker in REPLAY_AUTHENTICATED_MARKERS
-        if marker in normalized_body
-    ]
+    failure_markers = [m for m in REPLAY_FAILURE_MARKERS if m in normalized_body]
+    authenticated_markers = [m for m in REPLAY_AUTHENTICATED_MARKERS if m in normalized_body]
 
     if login_redirect or login_form_present or failure_markers:
         result = REPLAY_RESULT_REJECTED
@@ -3516,22 +2634,13 @@ def replay_authenticated_state(
         )
     elif response.status_code in {401, 403}:
         result = REPLAY_RESULT_REJECTED
-        reason = (
-            f"Replay ditolak oleh HTTP {response.status_code}; "
-            "authenticated access tidak diberikan."
-        )
+        reason = f"Replay ditolak oleh HTTP {response.status_code}; authenticated access tidak diberikan."
     elif response.status_code >= 500:
         result = REPLAY_RESULT_ERROR
-        reason = (
-            f"Replay menghasilkan HTTP {response.status_code}; "
-            "hasil security assessment tidak dapat ditentukan."
-        )
+        reason = f"Replay menghasilkan HTTP {response.status_code}; hasil security assessment tidak dapat ditentukan."
     elif response.status_code < 400 and authenticated_markers:
         result = REPLAY_RESULT_CONFIRMED
-        reason = (
-            "Replay response tidak kembali ke login dan mengandung "
-            "authenticated-state marker."
-        )
+        reason = "Replay response tidak kembali ke login dan mengandung authenticated-state marker."
     else:
         result = REPLAY_RESULT_REVIEW
         reason = (
@@ -3556,22 +2665,15 @@ def replay_authenticated_state(
     }
 
 
-def replay_target_from_session(
-    record: dict[str, Any],
-    explicit_url: str,
-) -> str:
-    """Resolve replay target from --url or successful authentication metadata."""
+def replay_target_from_session(record: dict[str, Any], explicit_url: str) -> str:
     if explicit_url:
         return validate_target_url(explicit_url)
-
-    auth = record.get("authentication") or {}
-    post_login_url = str(auth.get("post_login_url") or "").strip()
+    post_login_url = str((record.get("authentication") or {}).get("post_login_url") or "").strip()
     if not post_login_url:
         raise SessionError(
             "Session tidak memiliki authentication.post_login_url. "
             "Gunakan --url untuk menentukan protected endpoint."
         )
-
     return validate_target_url(post_login_url)
 
 
@@ -3590,42 +2692,27 @@ def load_replay_evidence() -> dict[str, Any]:
     try:
         raw = path.read_bytes()
         if raw.startswith(b"\xef\xbb\xbf"):
-            raise SessionError(
-                "session-probes.json menggunakan UTF-8 BOM."
-            )
+            raise SessionError("session-probes.json menggunakan UTF-8 BOM.")
         data = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SessionError(
-            f"Evidence JSON tidak dapat dibaca: {path}"
-        ) from exc
+        raise SessionError(f"Evidence JSON tidak dapat dibaca: {path}") from exc
 
     if not isinstance(data, dict):
         raise SessionError("Root session-probes.json harus berupa object.")
-
-    if str(data.get("project_id", "")).strip() not in {
-        "",
-        active_context().project_id,
-    }:
-        raise SessionError(
-            "project_id pada session-probes.json tidak sesuai active project."
-        )
+    if str(data.get("project_id", "")).strip() not in {"", active_context().project_id}:
+        raise SessionError("project_id pada session-probes.json tidak sesuai active project.")
 
     data.setdefault("schema_version", SCHEMA_VERSION)
     data.setdefault("project_id", active_context().project_id)
     data.setdefault("checklist", CHECKLIST_ID)
     data.setdefault("session_replay", [])
     data.setdefault("errors", [])
-
     if not isinstance(data["session_replay"], list):
-        raise SessionError(
-            "Field session_replay pada session-probes.json harus berupa list."
-        )
-
+        raise SessionError("Field session_replay pada session-probes.json harus berupa list.")
     return data
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    """Perform one bounded independent-client session replay."""
     data = load_artifact()
     ensure_project_match(data)
 
@@ -3637,36 +2724,22 @@ def cmd_replay(args: argparse.Namespace) -> int:
     status = str(record.get("status") or "").lower()
     outcome = str(auth.get("outcome") or "").upper()
 
-    # Replay is deliberately limited to a session that was actually confirmed
-    # by the authentication outcome engine. Historical sessions without an
-    # explicit SUCCESS outcome must not be replayed implicitly.
     if outcome != AUTH_OUTCOME_SUCCESS:
         raise SessionError(
             f"Session {session_id} tidak dapat direplay: "
             f"authentication.outcome harus SUCCESS, found {outcome or '-'}."
         )
-
     if status != "active":
-        raise SessionError(
-            f"Session {session_id} tidak active; controlled replay dibatalkan."
-        )
-
+        raise SessionError(f"Session {session_id} tidak active; controlled replay dibatalkan.")
     if not auth.get("value_encrypted"):
-        raise SessionError(
-            f"Session {session_id} tidak memiliki encrypted session value."
-        )
-
+        raise SessionError(f"Session {session_id} tidak memiliki encrypted session value.")
     if str(auth.get("type", "cookie")).lower() != "cookie":
         raise SessionError(
-            "Controlled session replay v1.1.9 saat ini hanya mendukung "
-            "session type cookie."
+            f"Controlled session replay v{SCRIPT_VERSION} saat ini hanya mendukung session type cookie."
         )
 
     target_url = replay_target_from_session(record, args.url)
     timeout = max(1, int(args.timeout))
-
-    # Confirm encryption key before decrypting. Plaintext exists only inside
-    # build_cookie_session()/requests.Session memory and is never serialized.
     verify_encryption_key()
 
     print("=" * 72)
@@ -3680,31 +2753,12 @@ def cmd_replay(args: argparse.Namespace) -> int:
     print("Client     : independent requests.Session")
     print()
 
-    print("[PASS] Session record ditemukan.")
-    print("[PASS] Authentication outcome : SUCCESS")
-    print("[PASS] Session status          : active")
-    print("[PASS] Session type            : cookie")
-    print("[PASS] Target berada dalam scope.")
-    print()
-    print("[STEP] Decrypting session value in memory...")
-
     session = build_cookie_session(record)
-    print("[PASS] Session value decrypted in memory.")
-    print()
-
     replay_started = utc_now()
     try:
-        response = session.get(
-            target_url,
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        replay_assessment = replay_authenticated_state(
-            response=response,
-            target_url=target_url,
-        )
+        response = session.get(target_url, timeout=timeout, allow_redirects=False)
+        replay_assessment = replay_authenticated_state(response=response, target_url=target_url)
     except requests.RequestException as exc:
-        replay_started = replay_started
         replay_assessment = {
             "result": REPLAY_RESULT_ERROR,
             "reason": f"Replay request gagal: {exc}",
@@ -3718,57 +2772,11 @@ def cmd_replay(args: argparse.Namespace) -> int:
             "failure_markers": [],
             "authenticated_state_markers": [],
         }
-        response = None
 
-    print("[STEP] Sending controlled replay request...")
-    print()
-    print("REPLAY REQUEST")
-    print(f"Method       : GET")
-    print(f"URL          : {target_url}")
-    print(f"Cookie       : {auth.get('name', 'ci_session')}=[REDACTED]")
-    print()
-
-    print("REPLAY RESPONSE")
-    print(f"Status       : {replay_assessment.get('status_code') or '-'}")
-    print(f"Final URL    : {replay_assessment.get('url') or '-'}")
-    print(
-        "Location     : "
-        f"{replay_assessment.get('location') or '-'}"
-    )
-    if response is not None:
-        print(
-            "Content-Type : "
-            f"{response.headers.get('Content-Type', '-')}"
-        )
-    print()
-
-    print("AUTHENTICATED STATE")
-    print(
-        "Login redirect       : "
-        f"{'YES' if replay_assessment.get('login_redirect') else 'NO'}"
-    )
-    print(
-        "Login form           : "
-        f"{'YES' if replay_assessment.get('login_form_present') else 'NO'}"
-    )
-    print(
-        "Authenticated marker : "
-        f"{'DETECTED' if replay_assessment.get('authenticated_state_markers') else 'NOT DETECTED'}"
-    )
-    print(
-        "Session replay       : "
-        f"{replay_assessment['result']}"
-    )
-    print()
-    print("SESSION REPLAY ASSESSMENT")
     print(f"Result               : {replay_assessment['result']}")
     print(
-        "Session replay       : "
+        f"Session replay       : "
         f"{'YES' if replay_assessment['result'] == REPLAY_RESULT_CONFIRMED else 'NO/UNCONFIRMED'}"
-    )
-    print(
-        "Finding              : "
-        f"{'REVIEW' if replay_assessment['result'] == REPLAY_RESULT_CONFIRMED else 'FALSE'}"
     )
     print(f"Reason               : {replay_assessment['reason']}")
 
@@ -3780,10 +2788,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         "client": "independent-requests-session",
         "result": replay_assessment["result"],
         "reason": replay_assessment["reason"],
-        "request": {
-            "cookie_name": str(auth.get("name") or ""),
-            "cookie_value": "[REDACTED]",
-        },
+        "request": {"cookie_name": str(auth.get("name") or ""), "cookie_value": "[REDACTED]"},
         "response": {
             "status_code": replay_assessment.get("status_code"),
             "url": replay_assessment.get("url"),
@@ -3793,9 +2798,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             "login_redirect": replay_assessment.get("login_redirect"),
             "login_form_present": replay_assessment.get("login_form_present"),
             "failure_markers": replay_assessment.get("failure_markers", []),
-            "authenticated_state_markers": replay_assessment.get(
-                "authenticated_state_markers", []
-            ),
+            "authenticated_state_markers": replay_assessment.get("authenticated_state_markers", []),
             "headers": replay_assessment.get("headers", {}),
             "body_info": replay_assessment.get("body_info", {}),
         },
@@ -3804,11 +2807,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
         "timestamp": replay_started,
     }
 
-    results = data.setdefault("results", {})
-    replay_results = results.setdefault("replay", [])
+    replay_results = data.setdefault("results", {}).setdefault("replay", [])
     if not isinstance(replay_results, list):
         replay_results = []
-        results["replay"] = replay_results
+        data["results"]["replay"] = replay_results
     replay_results.append(replay_record)
 
     summary = data.setdefault("summary", {})
@@ -3816,62 +2818,43 @@ def cmd_replay(args: argparse.Namespace) -> int:
     summary["replay_tested"] = int(summary.get("replay_tested", 0) or 0) + 1
     if replay_assessment["result"] == REPLAY_RESULT_CONFIRMED:
         summary["authenticated_access_observed"] = max(
-            int(summary.get("authenticated_access_observed", 0) or 0),
-            1,
+            int(summary.get("authenticated_access_observed", 0) or 0), 1
         )
-
-    # A replay confirmation is evidence that the session can be reused by an
-    # independent client. It is intentionally REVIEW, not an automatic
-    # vulnerability finding. REJECTED is PASS from the replay-control point of
-    # view but does not prove every authorization/invalidation control is sound.
-    if replay_assessment["result"] == REPLAY_RESULT_CONFIRMED:
-        assessment_result = "review"
-        requires_review = True
-        finding = False
-        note = (
-            "Controlled replay menggunakan authorized SUCCESS session berhasil "
-            "mencapai authenticated-state evidence. Session replay confirmed; "
-            "session fixation/rotation impact requires security assessment. "
-            "Ini bukan finding otomatis."
+        assessment_result, requires_review, note = (
+            "review",
+            True,
+            "Controlled replay menggunakan authorized SUCCESS session berhasil mencapai "
+            "authenticated-state evidence. Session replay confirmed; ini bukan finding otomatis.",
         )
     elif replay_assessment["result"] == REPLAY_RESULT_REJECTED:
-        assessment_result = "pass"
-        requires_review = False
-        finding = False
-        note = (
-            "Controlled replay menggunakan authorized SUCCESS session ditolak "
-            "oleh target atau kembali ke login. Session replay tidak terkonfirmasi."
+        assessment_result, requires_review, note = (
+            "pass",
+            False,
+            "Controlled replay ditolak oleh target atau kembali ke login.",
         )
     elif replay_assessment["result"] == REPLAY_RESULT_REVIEW:
-        assessment_result = "review"
-        requires_review = True
-        finding = False
-        note = (
-            "Controlled replay menghasilkan response yang ambigu; "
-            "authenticated state belum dapat dikonfirmasi secara otomatis."
+        assessment_result, requires_review, note = (
+            "review",
+            True,
+            "Controlled replay menghasilkan response yang ambigu.",
         )
     else:
-        assessment_result = "error"
-        requires_review = True
-        finding = False
-        note = (
-            "Controlled replay gagal dijalankan sehingga assessment "
-            "belum dapat ditentukan."
+        assessment_result, requires_review, note = (
+            "error",
+            True,
+            "Controlled replay gagal dijalankan.",
         )
 
     data["summary"]["requires_review"] = requires_review
-    data["summary"]["finding"] = finding
+    data["summary"]["finding"] = False
     data["assessment"] = {
         "result": assessment_result,
-        "finding": finding,
+        "finding": False,
         "requires_review": requires_review,
         "note": note,
     }
     data["checklist"]["status"] = "completed"
-    data["target"]["hostname"] = (
-        urlparse(target_url).hostname
-        or (data.get("target") or {}).get("hostname", "")
-    )
+    data["target"]["hostname"] = urlparse(target_url).hostname or (data.get("target") or {}).get("hostname", "")
     data["target"]["url"] = target_url
 
     evidence = load_replay_evidence()
@@ -3880,55 +2863,43 @@ def cmd_replay(args: argparse.Namespace) -> int:
     save_json(evidence_file(), evidence)
     save_artifact(data)
 
-    print()
-    if replay_assessment["result"] == REPLAY_RESULT_CONFIRMED:
-        print(
-            "[REVIEW] Session replay CONFIRMED. "
-            "Lakukan assessment session fixation/rotation; "
-            "finding tidak dibuat otomatis."
-        )
-    elif replay_assessment["result"] == REPLAY_RESULT_REJECTED:
-        print("[PASS] Controlled session replay ditolak oleh target.")
-    elif replay_assessment["result"] == REPLAY_RESULT_REVIEW:
-        print(
-            "[REVIEW] Controlled session replay belum memberikan "
-            "authenticated-state evidence yang cukup."
-        )
-    else:
-        print("[REVIEW] Controlled session replay mengalami error.")
-
     print(f"FILE     : {session_file()}")
     print(f"EVIDENCE : {evidence_file()}")
     return 0
 
 
 def cmd_status(_: argparse.Namespace) -> int:
+    path = session_file()
+    if not path.exists():
+        print("=" * 72)
+        print(" Authentication Session Status")
+        print("=" * 72)
+        print(f"Project ID : {active_context().project_id}")
+        print(f"Checklist  : {CHECKLIST_ID}")
+        print("Status     : -")
+        print("Total      : 0")
+        print("Active     : 0")
+        print("Revoked    : 0")
+        print(f"[INFO] {INIT_HINT}")
+        return 0
+
     data = load_artifact()
     ensure_project_match(data)
     records = session_records(data)
 
-    active = sum(
-        1 for item in records
-        if str(item.get("status", "")).lower() == "active"
-    )
-    revoked = sum(
-        1 for item in records
-        if str(item.get("status", "")).lower() == "revoked"
-    )
+    active = sum(1 for item in records if str(item.get("status", "")).lower() == "active")
+    revoked = sum(1 for item in records if str(item.get("status", "")).lower() == "revoked")
 
     print("=" * 72)
     print(" Authentication Session Status")
     print("=" * 72)
     print(f"Project ID : {active_context().project_id}")
+    print(f"Checklist  : {CHECKLIST_ID}")
+    print(f"Status     : {(data.get('checklist') or {}).get('status', '-')}")
     print(f"Total      : {len(records)}")
     print(f"Active     : {active}")
     print(f"Revoked    : {revoked}")
-
-    if active:
-        print("[PASS] Authorized session tersedia.")
-    else:
-        print("[WARN] Belum ada authorized session aktif.")
-
+    print("[PASS] Authorized session tersedia." if active else "[WARN] Belum ada authorized session aktif.")
     return 0
 
 
@@ -3939,8 +2910,7 @@ def cmd_verify(_: argparse.Namespace) -> int:
 
     if str(data.get("schema_version")) != SCHEMA_VERSION:
         raise SessionError(
-            f"schema_version harus {SCHEMA_VERSION}; "
-            f"found {data.get('schema_version')}"
+            f"schema_version harus {SCHEMA_VERSION}; found {data.get('schema_version')}"
         )
 
     tool = data.get("tool") or {}
@@ -3948,8 +2918,7 @@ def cmd_verify(_: argparse.Namespace) -> int:
         raise SessionError("tool.script harus session.py.")
     if tool.get("version") != SCRIPT_VERSION:
         raise SessionError(
-            f"tool.version tidak sesuai script. "
-            f"Expected {SCRIPT_VERSION}; Found {tool.get('version')}"
+            f"tool.version tidak sesuai script. Expected {SCRIPT_VERSION}; Found {tool.get('version')}"
         )
 
     checklist = data.get("checklist") or {}
@@ -3968,18 +2937,11 @@ def cmd_verify(_: argparse.Namespace) -> int:
 
     methodology = data.get("methodology") or {}
     if methodology.get("session_value_plaintext_in_artifact") is not False:
-        raise SessionError(
-            "methodology.session_value_plaintext_in_artifact harus false."
-        )
-    if methodology.get("session_secret_encryption") != (
-        "project Fernet key via preparation.secrets"
-    ):
+        raise SessionError("methodology.session_value_plaintext_in_artifact harus false.")
+    if methodology.get("session_secret_encryption") != "project Fernet key via preparation.secrets":
         raise SessionError("Metode enkripsi session tidak canonical.")
-
     if methodology.get("controlled_session_replay", True) is not True:
-        raise SessionError(
-            "methodology.controlled_session_replay harus true."
-        )
+        raise SessionError("methodology.controlled_session_replay harus true.")
 
     baseline = data.get("baseline") or {}
     if not baseline.get("account_source"):
@@ -3987,119 +2949,60 @@ def cmd_verify(_: argparse.Namespace) -> int:
     if not baseline.get("encryption_key_source"):
         raise SessionError("baseline.encryption_key_source wajib ada.")
 
-    toolchain = data.get("toolchain") or {}
-    mandatory = toolchain.get("mandatory") or []
+    mandatory = (data.get("toolchain") or {}).get("mandatory") or []
     for required in (
-        "Python",
-        "requests",
-        "PyYAML",
-        "accounts.yaml",
-        "preparation.secrets",
-        "preparation.context",
-        "BeautifulSoup",
+        "Python", "requests", "PyYAML", "accounts.yaml",
+        "preparation.secrets", "preparation.context", "BeautifulSoup",
     ):
         if required not in mandatory:
-            raise SessionError(
-                f"toolchain.mandatory tidak memuat {required}."
-            )
+            raise SessionError(f"toolchain.mandatory tidak memuat {required}.")
 
-    summary = data.get("summary") or {}
-    authentication_status = str(
-        data.get("source_status", {}).get("authentication", "not-tested")
-    )
+    authentication_status = str((data.get("source_status") or {}).get("authentication", "not-tested"))
     if authentication_status not in {"not-tested", "completed"}:
-        raise SessionError(
-            "source_status.authentication harus not-tested atau completed."
-        )
+        raise SessionError("source_status.authentication harus not-tested atau completed.")
 
-    results = data.get("results") or {}
-    replay_results = results.get("replay", [])
+    replay_results = (data.get("results") or {}).get("replay", [])
     if replay_results is not None and not isinstance(replay_results, list):
         raise SessionError("results.replay harus berupa list jika tersedia.")
     for replay in replay_results:
         if not isinstance(replay, dict):
             raise SessionError("Setiap results.replay item harus berupa mapping.")
         if not SESSION_ID_RE.match(str(replay.get("session_id", ""))):
-            raise SessionError(
-                f"Replay session_id tidak valid: {replay.get('session_id', '-')}"
-            )
-        if replay.get("request", {}).get("cookie_value") != "[REDACTED]":
-            raise SessionError(
-                "Replay request cookie_value wajib [REDACTED]."
-            )
+            raise SessionError(f"Replay session_id tidak valid: {replay.get('session_id', '-')}")
+        if (replay.get("request") or {}).get("cookie_value") != "[REDACTED]":
+            raise SessionError("Replay request cookie_value wajib [REDACTED].")
         if replay.get("plaintext_session_persisted") is not False:
-            raise SessionError(
-                "Replay plaintext_session_persisted harus false."
-            )
+            raise SessionError("Replay plaintext_session_persisted harus false.")
 
     records = session_records(data)
-    if authentication_status == "not-tested" and not records:
-        # No valid credential/session is an allowed not-tested state. This is
-        # not a schema failure and must not make verify fail.
-        summary.setdefault("authentication_attempted", False)
-        summary.setdefault("valid_credentials_available", None)
-        data["assessment"] = {
-            **(data.get("assessment") or {}),
-            "result": "not-tested",
-            "finding": False,
-            "requires_review": False,
-        }
     for record in records:
         sid = str(record.get("session_id", ""))
         if not SESSION_ID_RE.match(sid):
             raise SessionError(f"session_id tidak valid: {sid}")
-
         if not record.get("account_id"):
             raise SessionError(f"{sid}: account_id wajib ada.")
-
         auth = record.get("authentication")
         if not isinstance(auth, dict):
             raise SessionError(f"{sid}: authentication wajib mapping.")
-
         if not auth.get("name"):
             raise SessionError(f"{sid}: authentication.name wajib ada.")
-
         outcome = str(auth.get("outcome") or "").upper()
-        if outcome and outcome not in {
-            AUTH_OUTCOME_SUCCESS,
-            AUTH_OUTCOME_FAILED,
-            AUTH_OUTCOME_UNCONFIRMED,
-        }:
-            raise SessionError(
-                f"{sid}: authentication.outcome tidak valid: {outcome}"
-            )
-
+        if outcome and outcome not in {AUTH_OUTCOME_SUCCESS, AUTH_OUTCOME_FAILED, AUTH_OUTCOME_UNCONFIRMED}:
+            raise SessionError(f"{sid}: authentication.outcome tidak valid: {outcome}")
         encrypted = auth.get("value_encrypted")
-        if not isinstance(encrypted, str) or not encrypted:
-            raise SessionError(
-                f"{sid}: value_encrypted wajib berisi ciphertext."
-            )
+        if not isinstance(encrypted, str) or not encrypted or encrypted == "[REDACTED]":
+            raise SessionError(f"{sid}: value_encrypted wajib berisi ciphertext valid.")
+        plaintext = decrypt_session_value(encrypted)
+        if not plaintext:
+            raise SessionError(f"{sid}: ciphertext mendekripsi ke nilai kosong.")
+        plaintext = ""
 
-        if encrypted == "[REDACTED]":
-            raise SessionError(
-                f"{sid}: value_encrypted tidak boleh berupa [REDACTED]."
-            )
-
-        # Verify the ciphertext without exposing plaintext.
-        try:
-            plaintext = decrypt_session_value(encrypted)
-            if not plaintext:
-                raise SessionError(f"{sid}: ciphertext mendekripsi ke nilai kosong.")
-            plaintext = ""
-        except SessionError:
-            raise
-
-    evidence = data.get("evidence") or {}
-    if evidence.get("session_probes") != (
-        "07-authentication/session/evidence/session-probes.json"
-    ):
+    expected_evidence_path = f"{PHASE_DIR}/{SESSION_DIR}/{EVIDENCE_DIR}/{EVIDENCE_FILE}"
+    if (data.get("evidence") or {}).get("session_probes") != expected_evidence_path:
         raise SessionError("evidence.session_probes tidak canonical.")
-
     if not isinstance(data.get("errors"), list):
         raise SessionError("errors harus berupa list.")
-
-    notes = data.get("notes")
-    if not isinstance(notes, list):
+    if not isinstance(data.get("notes"), list):
         raise SessionError("notes harus berupa list.")
 
     raw = path.read_bytes()
@@ -4114,17 +3017,11 @@ def cmd_verify(_: argparse.Namespace) -> int:
     print(f"[PASS] Project   : {context.project_id}")
     print(f"[PASS] File      : {path}")
     print(f"[PASS] Sessions  : {len(records)}")
-    if not records:
-        print(
-            "[PASS] Authenticated session: belum tersedia; "
-            "status assessment = not-tested."
-        )
-        print(
-            "[PASS] Valid credential requirement: tidak menjadi syarat "
-            "untuk verify canonical artifact."
-        )
-    else:
-        print("[PASS] Session values: encrypted and decryptable.")
+    print(
+        "[PASS] Session values: encrypted and decryptable."
+        if records
+        else "[PASS] Authenticated session: belum tersedia; status assessment = not-tested."
+    )
     print("[PASS] Encoding  : UTF-8 tanpa BOM")
     return 0
 
@@ -4135,149 +3032,85 @@ def cmd_remove(args: argparse.Namespace) -> int:
     records = session_records(data)
 
     wanted = args.session_id.upper()
-    found = False
-    new_records: list[dict[str, Any]] = []
-
-    for record in records:
-        if str(record.get("session_id", "")).upper() == wanted:
-            found = True
-            continue
-        new_records.append(record)
-
-    if not found:
+    new_records = [r for r in records if str(r.get("session_id", "")).upper() != wanted]
+    if len(new_records) == len(records):
         raise SessionError(f"Session {args.session_id} tidak ditemukan.")
 
     data["sessions"] = new_records
     save_artifact(data)
-
-    print(f"[PASS] Session {args.session_id.upper()} dihapus dari artifact.")
+    print(f"[PASS] Session {wanted} dihapus dari artifact.")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Examples / Typical Workflow:\n"
+        "  python scripts/authentication/session.py version\n"
+        "  python scripts/authentication/session.py init\n"
+        "  python scripts/authentication/session.py add --account-id TA-001\n"
+        "  python scripts/authentication/session.py add --account-id TA-001 --debug-login\n"
+        "  python scripts/authentication/session.py list\n"
+        "  python scripts/authentication/session.py show S-001\n"
+        "  python scripts/authentication/session.py analyze --session-id S-001 --url /home\n"
+        "  python scripts/authentication/session.py replay --session-id S-001\n"
+        "  python scripts/authentication/session.py replay --session-id S-001 --url /home\n"
+        "  python scripts/authentication/session.py status\n"
+        "  python scripts/authentication/session.py verify\n"
+        "  python scripts/authentication/session.py remove S-001\n"
+        "\n"
+        "Notes:\n"
+        f"  - {INIT_HINT}\n"
+        "  - Session values are encrypted at rest with the project Fernet key.\n"
+        "  - Plaintext session values are never persisted to YAML/JSON artifacts.\n"
+        "  - --debug-login traces POST/redirect/cookies interactively without saving.\n"
+    )
     parser = argparse.ArgumentParser(
-        description="BrebesKab-CSIRT-Tools - Authentication Session Management"
+        prog="session.py",
+        description=(
+            f"BrebesKab-CSIRT-Tools - {CHECKLIST_NAME} ({CHECKLIST_ID})\n"
+            f"Phase: {PHASE_NAME} ({PHASE_DIR})"
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    sub = parser.add_subparsers(dest="command")
-
+    sub = parser.add_subparsers(dest="command", title="Commands", metavar="<command>")
     sub.add_parser("version", help="Tampilkan versi dan metodologi.")
-
     sub.add_parser("init", help="Inisialisasi canonical session.yaml.")
 
-    add = sub.add_parser(
-        "add",
-        help="Simpan authorized session value secara terenkripsi.",
-    )
-    add.add_argument("--account-id", required=True)
-    add.add_argument(
-        "--type",
-        choices=("cookie", "header"),
-        default="cookie",
-    )
-    add.add_argument(
-        "--name",
-        default="",
-        help=(
-            "Nama session cookie/header. Jika tidak diberikan, session.py "
-            "melakukan auto discovery terhadap cookie pada response GET target."
-        ),
-    )
-    add.add_argument("--path", default="/")
-    add.add_argument("--domain", default="")
-    add.add_argument(
-        "--header-name",
-        default="Authorization",
-    )
-    add.add_argument(
-        "--source-method",
-        choices=("manual-login", "authorized-automation"),
-        default="manual-login",
-    )
-    add.add_argument(
-        "--human-interaction",
-        action="store_true",
-        help="Tandai session diperoleh setelah human interaction.",
-    )
-    add.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_TIMEOUT,
-        help="Timeout request/login HTTP dalam detik.",
-    )
-    add.add_argument(
-        "--browser-wait",
-        type=int,
-        default=300,
-        help=(
-            "Maksimum waktu browser menunggu human interaction/login "
-            "(default 300 detik)."
-        ),
-    )
-    add.add_argument(
-        "--debug-login",
-        action="store_true",
-        help=(
-            "Mode debug interaktif: buka login, tampilkan cookie sebelum "
-            "login, isi credential otomatis, jangan klik Login otomatis, "
-            "tangkap POST/response/redirect, lalu tampilkan cookie sesudah "
-            "login. Tidak menyimpan session ke artifact."
-        ),
-    )
+    add = sub.add_parser("add", help="Tangkap dan simpan authorized session secara terenkripsi.")
+    add.add_argument("--account-id", required=True, help="ID test account aktif (mis. TA-001).")
+    add.add_argument("--type", choices=("cookie", "header"), default="cookie", help="Jenis session (default: cookie).")
+    add.add_argument("--name", default="", help="Nama session cookie/header (auto-discovery jika kosong).")
+    add.add_argument("--path", default="/", help="Path cookie (default: /).")
+    add.add_argument("--domain", default="", help="Domain cookie (opsional).")
+    add.add_argument("--header-name", default="Authorization", help="Nama header jika --type header.")
+    add.add_argument("--source-method", choices=("manual-login", "authorized-automation"), default="manual-login", help="Label sumber akuisisi session.")
+    add.add_argument("--human-interaction", action="store_true", help="Tandai session diperoleh setelah human interaction.")
+    add.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"Timeout request/login HTTP (default: {DEFAULT_TIMEOUT}s).")
+    add.add_argument("--browser-wait", type=int, default=300, help="Maksimum waktu browser menunggu login (default: 300s).")
+    add.add_argument("--debug-login", action="store_true", help="Mode debug interaktif tanpa menyimpan session ke artifact.")
 
     sub.add_parser("list", help="Daftar session tanpa menampilkan secret.")
 
-    show = sub.add_parser("show", help="Tampilkan metadata session.")
-    show.add_argument("session_id")
+    show = sub.add_parser("show", help="Tampilkan metadata satu session.")
+    show.add_argument("session_id", help="Session ID (mis. S-001).")
 
-    analyze = sub.add_parser(
-        "analyze",
-        help="Uji bounded reuse authenticated session.",
-    )
-    analyze.add_argument("--session-id", required=True)
-    analyze.add_argument(
-        "--url",
-        required=True,
-        help="Protected URL dalam scope yang ingin diuji.",
-    )
-    analyze.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_TIMEOUT,
-    )
+    analyze = sub.add_parser("analyze", help="Uji bounded reuse authenticated session.")
+    analyze.add_argument("--session-id", required=True, help="Session ID aktif (mis. S-001).")
+    analyze.add_argument("--url", required=True, help="Protected URL dalam scope (mis. /home).")
+    analyze.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"Timeout HTTP request (default: {DEFAULT_TIMEOUT}s).")
 
-    replay = sub.add_parser(
-        "replay",
-        help="Lakukan controlled session-replay verification dengan authorized SUCCESS session.",
-    )
-    replay.add_argument("--session-id", required=True)
-    replay.add_argument(
-        "--url",
-        default="",
-        help=(
-            "Protected URL dalam scope. Jika tidak diberikan, gunakan "
-            "authentication.post_login_url dari session SUCCESS."
-        ),
-    )
-    replay.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_TIMEOUT,
-        help="Timeout request replay dalam detik.",
-    )
+    replay = sub.add_parser("replay", help="Lakukan controlled session-replay verification.")
+    replay.add_argument("--session-id", required=True, help="Session ID dengan outcome SUCCESS.")
+    replay.add_argument("--url", default="", help="Protected URL dalam scope (default: authentication.post_login_url).")
+    replay.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"Timeout request replay (default: {DEFAULT_TIMEOUT}s).")
 
-    sub.add_parser("status", help="Tampilkan status session.")
+    sub.add_parser("status", help="Tampilkan ringkasan status session.")
+    sub.add_parser("verify", help="Validasi canonical artifact dan decryptability ciphertext.")
 
-    sub.add_parser(
-        "verify",
-        help="Validasi canonical artifact dan decryptability ciphertext.",
-    )
-
-    remove = sub.add_parser(
-        "remove",
-        help="Hapus session record dari artifact.",
-    )
-    remove.add_argument("session_id")
+    remove = sub.add_parser("remove", help="Hapus satu session record dari artifact.")
+    remove.add_argument("session_id", help="Session ID yang akan dihapus (mis. S-001).")
 
     return parser
 
@@ -4291,31 +3124,19 @@ def main() -> int:
         return 1
 
     try:
-        command = args.command
-        if command == "version":
-            return cmd_version(args)
-        if command == "init":
-            return cmd_init(args)
-        if command == "add":
-            return cmd_add(args)
-        if command == "list":
-            return cmd_list(args)
-        if command == "show":
-            return cmd_show(args)
-        if command == "analyze":
-            return cmd_analyze(args)
-        if command == "replay":
-            return cmd_replay(args)
-        if command == "status":
-            return cmd_status(args)
-        if command == "verify":
-            return cmd_verify(args)
-        if command == "remove":
-            return cmd_remove(args)
-
-        parser.error(f"Command tidak dikenal: {command}")
-        return 2
-
+        handlers = {
+            "version": cmd_version,
+            "init": cmd_init,
+            "add": cmd_add,
+            "list": cmd_list,
+            "show": cmd_show,
+            "analyze": cmd_analyze,
+            "replay": cmd_replay,
+            "status": cmd_status,
+            "verify": cmd_verify,
+            "remove": cmd_remove,
+        }
+        return handlers[args.command](args)
     except KeyboardInterrupt:
         print("\n[WARN] Dibatalkan oleh pengguna.")
         return 130
