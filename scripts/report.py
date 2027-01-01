@@ -4,6 +4,7 @@ BrebesKab-CSIRT-Tools — Deterministic Penetration Test Report Generator
 
 Generates:
     <project_root>/23-final-sign-off/penetration-test-report.docx
+    <project_root>/23-final-sign-off/gemini-analysis.json (optional, when --gemini-analyze is set)
 
 Template:
     <repo_root>/reports/templates/template.docx
@@ -22,9 +23,9 @@ Primary inputs:
 Design principles:
 - Evidence is the source of truth.
 - This script never changes finding/checklist status in evidence.
-- ChatGPT recommendations are optional expert-review material.
+- ChatGPT recommendations and Gemini advisory analysis are optional review material.
 - Recommendations are validated before inclusion.
-- Missing recommendation file does not prevent report generation.
+- Missing recommendation file or Gemini API failure does not prevent report generation.
 - Dates/statuses are not invented from the report generation timestamp.
 - The report is deterministic and suitable for repeatable generation.
 
@@ -40,6 +41,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -65,7 +67,7 @@ except ImportError:
     raise SystemExit(2)
 
 
-SCRIPT_VERSION = "1.4.0"
+SCRIPT_VERSION = "1.5.0"
 
 ACTIVE_PROJECT_RELATIVE = Path(".runtime") / "active-project.yaml"
 FINAL_DIRNAME = "23-final-sign-off"
@@ -74,6 +76,7 @@ EVIDENCE_JSON = "evidence.json"
 EVIDENCE_YAML = "evidence.yaml"
 REPORT_PROMPT = "report-prompt.md"
 RECOMMENDATION_FILE = "chatgpt-recommendation.yaml"
+GEMINI_ANALYSIS_FILE = "gemini-analysis.json"
 OUTPUT_DOCX = "penetration-test-report.docx"
 TEMPLATE_RELATIVE = Path("reports") / "templates" / "template.docx"
 BODYREPORT_TAG = "{{BODYREPORT}}"
@@ -103,6 +106,29 @@ MARGIN_TOP = 0.72
 MARGIN_BOTTOM = 0.65
 MARGIN_LEFT = 0.72
 MARGIN_RIGHT = 0.72
+
+
+# ---------------------------------------------------------------------------
+# Gemini advisor integration
+# ---------------------------------------------------------------------------
+
+def _load_gemini_advisor() -> Any:
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import gemini_advisor  # type: ignore[import-not-found]
+        return gemini_advisor
+    except ImportError:
+        return None
+
+
+def _default_gemini_model(advisor: Any) -> str:
+    if advisor is not None:
+        val = getattr(advisor, "DEFAULT_MODEL", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "gemini-2.5-flash"
 
 
 # ---------------------------------------------------------------------------
@@ -476,14 +502,6 @@ def load_checklist_definition_map(
     if project_root is not None:
         _CHECKLIST_DEF_CACHE[cache_key] = result
     return result
-
-
-def load_checklist_title_map(project_root: Path | None) -> dict[str, str]:
-    return {
-        cid: details["title"]
-        for cid, details in load_checklist_definition_map(project_root).items()
-        if details.get("title")
-    }
 
 
 def _normalize_checklist_record(
@@ -1202,7 +1220,13 @@ def recommendation_priority_counts(recs: list[dict[str, Any]]) -> Counter:
 # Report sections
 # ---------------------------------------------------------------------------
 
-def add_cover(doc: Document, meta: dict[str, Any], evidence_path: Path, recommendation_path: Path | None):
+def add_cover(
+    doc: Document,
+    meta: dict[str, Any],
+    evidence_path: Path,
+    recommendation_path: Path | None,
+    gemini_analysis: dict[str, Any] | None = None,
+):
     add_title(doc, "LAPORAN UJI PENETRASI", "BrebesKab-CSIRT-Tools — Pengujian Berbasis Evidence")
 
     p = doc.add_paragraph()
@@ -1214,6 +1238,14 @@ def add_cover(doc: Document, meta: dict[str, Any], evidence_path: Path, recommen
     p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
     r2 = p2.add_run(meta["target"])
     set_run_font(r2, 11)
+
+    ai_status = "Tidak disediakan"
+    if recommendation_path and gemini_analysis:
+        ai_status = "Disertakan (ChatGPT + Gemini Advisory)"
+    elif recommendation_path:
+        ai_status = "Disertakan (ChatGPT)"
+    elif gemini_analysis:
+        ai_status = "Disertakan (Gemini Advisory)"
 
     doc.add_paragraph()
     add_table(
@@ -1227,7 +1259,7 @@ def add_cover(doc: Document, meta: dict[str, Any], evidence_path: Path, recommen
             ["Peninjau", meta["reviewer"]],
             ["Evidence Dibuat", meta["generated_at"]],
             ["Sumber Evidence", evidence_path.name],
-            ["Tinjauan Berbantuan AI", "Disertakan" if recommendation_path else "Tidak disediakan"],
+            ["Tinjauan Berbantuan AI", ai_status],
         ],
         widths=[2.0, 4.7],
     )
@@ -1790,6 +1822,74 @@ def add_signoff(doc: Document, meta: dict[str, Any], metrics: dict[str, Any], re
     )
 
 
+def add_gemini_advisory(doc: Document, gemini_analysis: dict[str, Any] | None):
+    doc.add_heading("14a. Analisis Tambahan Gemini (Advisory)", level=1)
+    if not gemini_analysis:
+        doc.add_paragraph(
+            "Analisis tambahan Gemini tidak dijalankan atau tidak tersedia pada run ini. "
+            "Laporan tetap mengacu penuh pada evidence yang dikumpulkan."
+        )
+        return
+
+    add_note_box(
+        doc,
+        "Catatan Advisory AI (Bukan Temuan Terkonfirmasi)",
+        "Bagian ini dihasilkan oleh Gemini API dari ringkasan evidence yang sudah diredaksi. "
+        "Hasilnya bersifat saran triase/retest dan tidak mengubah status checklist maupun temuan resmi.",
+        fill="F3E5F5",
+    )
+
+    brief = safe_text(gemini_analysis.get("executive_brief"), "")
+    if brief:
+        doc.add_heading("Ringkasan Tambahan", level=2)
+        doc.add_paragraph(brief)
+
+    gaps = gemini_analysis.get("coverage_gaps")
+    if isinstance(gaps, list) and gaps:
+        doc.add_heading("Celah Cakupan (Fase Lanjutan / Maintenance)", level=2)
+        for item in gaps:
+            add_bullet(doc, clean_multiline(item))
+    elif isinstance(gaps, str) and gaps.strip():
+        doc.add_heading("Celah Cakupan (Fase Lanjutan / Maintenance)", level=2)
+        doc.add_paragraph(gaps.strip())
+
+    actions = gemini_analysis.get("prioritized_actions")
+    if isinstance(actions, list) and actions:
+        doc.add_heading("Rencana Aksi Terprioritas (Advisory)", level=2)
+        rows = []
+        for idx, act in enumerate(actions, start=1):
+            if not isinstance(act, dict):
+                rows.append([f"A-{idx:02d}", "—", clean_multiline(act), "—", "—"])
+                continue
+            cids = act.get("checklist_ids")
+            cid_text = ", ".join(str(x) for x in cids) if isinstance(cids, list) else safe_text(cids)
+            steps = act.get("validation_steps")
+            steps_text = clean_multiline(steps) if steps else "—"
+            rows.append([
+                safe_text(act.get("id"), f"A-{idx:02d}"),
+                safe_text(act.get("priority"), "—"),
+                safe_text(act.get("title"), "—"),
+                cid_text,
+                truncate_with_marker(f"{safe_text(act.get('rationale'), '')}\nValidasi: {steps_text}", 350),
+            ])
+        add_table(
+            doc,
+            ["ID", "Prioritas", "Aksi", "Checklist", "Alasan & Validasi"],
+            rows,
+            widths=[0.65, 0.85, 1.85, 0.95, 2.4],
+            font_size=7.5,
+        )
+
+    retest_plan = gemini_analysis.get("retest_after_maintenance")
+    if retest_plan:
+        doc.add_heading("Rencana Retest Pasca-Maintenance", level=2)
+        if isinstance(retest_plan, list):
+            for step in retest_plan:
+                add_bullet(doc, clean_multiline(step))
+        else:
+            doc.add_paragraph(clean_multiline(retest_plan))
+
+
 def add_appendix_checklist_matrix(doc: Document, checklists: list[dict[str, Any]]):
     doc.add_heading("Lampiran A — Matriks Daftar Periksa", level=1)
     rows = [
@@ -1998,12 +2098,13 @@ def build_body_document(
     recommendation_path: Path | None,
     recommendation_errors: list[str],
     report_time: str,
+    gemini_analysis: dict[str, Any] | None = None,
 ) -> Document:
     doc = Document(template_path)
     clear_document_body(doc)
     style_document(doc)
 
-    add_cover(doc, meta, evidence_path, recommendation_path if recommendations else None)
+    add_cover(doc, meta, evidence_path, recommendation_path if recommendations else None, gemini_analysis=gemini_analysis)
     doc.add_page_break()
 
     add_executive_summary(doc, meta, metrics, checklists, findings, recommendations)
@@ -2020,6 +2121,7 @@ def build_body_document(
     add_conclusion(doc, metrics, findings, checklists)
     add_consistency_notes(doc, evidence, metrics, recommendation_errors)
     add_signoff(doc, meta, metrics, report_time)
+    add_gemini_advisory(doc, gemini_analysis)
 
     localize_report_document(doc)
     return doc
@@ -2076,6 +2178,7 @@ def generate_report(
     output_path: Path,
     template_path: Path,
     report_time: str,
+    gemini_analysis: dict[str, Any] | None = None,
 ) -> None:
     checklists = extract_checklists(evidence, project_root=project_root)
     source_files = extract_source_files(evidence)
@@ -2095,6 +2198,7 @@ def generate_report(
         recommendation_path=recommendation_path,
         recommendation_errors=recommendation_errors,
         report_time=report_time,
+        gemini_analysis=gemini_analysis,
     )
     appendix_doc = build_appendix_document(
         template_path=template_path,
@@ -2141,6 +2245,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--report-time", default=None, help="Optional ISO timestamp for deterministic sign-off.")
     parser.add_argument("--no-recommendations", action="store_true")
+    parser.add_argument("--gemini-analyze", action="store_true", help="Collect compact evidence summary and request advisory analysis from Gemini API.")
+    parser.add_argument("--gemini-model", default=None, help="Gemini model name (defaults to gemini_advisor.DEFAULT_MODEL / gemini-2.5-flash).")
+    parser.add_argument("--gemini-timeout", type=int, default=60, help="HTTP timeout in seconds for Gemini API.")
+    parser.add_argument("--save-gemini-analysis", default=None, help="Output JSON path for Gemini analysis (defaults to <project_root>/23-final-sign-off/gemini-analysis.json).")
     parser.add_argument("--version", action="version", version=f"%(prog)s {SCRIPT_VERSION}")
     return parser.parse_args()
 
@@ -2157,6 +2265,7 @@ def main() -> int:
 
         checklists = extract_checklists(evidence, project_root=project_root)
         source_files = extract_source_files(evidence)
+        findings = extract_findings(evidence)
 
         recommendation_errors: list[str] = []
         recommendation_path: Path | None = None
@@ -2191,6 +2300,39 @@ def main() -> int:
 
         report_time = (args.report_time or "").strip() or utc_now_iso()
 
+        gemini_analysis: dict[str, Any] | None = None
+        gemini_out_path = (
+            Path(args.save_gemini_analysis).expanduser()
+            if args.save_gemini_analysis
+            else project_root / FINAL_DIRNAME / GEMINI_ANALYSIS_FILE
+        )
+        if not gemini_out_path.is_absolute():
+            gemini_out_path = project_root / gemini_out_path
+
+        if args.gemini_analyze:
+            advisor = _load_gemini_advisor()
+            if advisor is None:
+                print("[WARN] gemini_advisor.py tidak dapat dimuat; lanjutkan tanpa analisis Gemini.")
+            else:
+                model_name = (args.gemini_model or "").strip() or _default_gemini_model(advisor)
+                try:
+                    compact_payload = advisor.build_compact_payload(
+                        evidence=evidence,
+                        checklists=checklists,
+                        findings=findings,
+                    )
+                    analyzed = advisor.analyze_with_gemini(
+                        compact_payload,
+                        model=model_name,
+                        timeout=args.gemini_timeout,
+                    )
+                    if isinstance(analyzed, dict):
+                        gemini_analysis = analyzed
+                        advisor.save_analysis(gemini_out_path, gemini_analysis)
+                        print(f"[PASS] Gemini analysis saved: {gemini_out_path}")
+                except Exception as exc:
+                    print(f"[WARN] Gemini analysis gagal ({exc}); lanjutkan pembuatan DOCX berbasis evidence.")
+
         if recommendation_errors:
             print(f"[WARN] Recommendation validation failed ({len(recommendation_errors)} issue(s)); excluded.")
             for error in recommendation_errors:
@@ -2207,6 +2349,7 @@ def main() -> int:
             output_path=output_path,
             template_path=template_path,
             report_time=report_time,
+            gemini_analysis=gemini_analysis,
         )
         print(f"[PASS] Word report generated: {output_path}")
         return 0

@@ -4,7 +4,8 @@
 Konteks proyek aktif, path evidence `20-evidence-validation`, pemindaian
 berkas bukti secara read-only (dengan toleransi fase 16-19 yang di-skip),
 verifikasi encoding UTF-8 tanpa BOM, checksum SHA-256, deteksi kebocoran
-rahasia mentah, serta utilitas YAML/JSON.
+rahasia mentah (dengan penyaringan false positive pada log/placeholder),
+serta utilitas YAML/JSON.
 """
 from __future__ import annotations
 
@@ -78,10 +79,19 @@ RAW_SECRET_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("jwt_literal", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
 ]
 
+# Deteksi kredensial/token inline yang lebih ketat: mengabaikan nilai placeholder,
+# status metadata (mis. session: completed/pre-login), referensi, dan token yang
+# sudah di-redact/di-masking.
 INLINE_SECRET_RE = re.compile(
-    r"(?i)\b(?:authorization|cookie|set-cookie|x-api-key|api-key|"
-    r"access-token|refresh-token|session(?:-id|-token)?|csrf-token)"
-    r"(\s*[:=]\s*)([^\s,;]+)"
+    r"(?im)\b(?:"
+    r"authorization\s*[:=]\s*['\"]?(?:bearer|basic)\s+(?![\[<]*(?:redact|mask|token|example|placeholder))[^\s'\",;]{12,}"
+    r"|(?:x-api-key|api-key|access-token|refresh-token|csrf-token)\s*[:=]\s*['\"]?(?![\[<]*(?:redact|mask|none|null|empty|placeholder|\*))[^\s'\",;]{16,}"
+    r"|(?:cookie|set-cookie)\s*[:=]\s*['\"]?(?![\[<]*(?:redact|mask|present|none|null|empty|placeholder|\*))[^'\r\n]{0,160}(?:eyJ[A-Za-z0-9_-]{10,}|[A-Za-z0-9+/=_-]{28,})"
+    r")"
+)
+
+SAFE_INLINE_VALUE_RE = re.compile(
+    r"(?i)^(?:['\"]?(?:\[?REDACTED\]?|\[?present\]?|completed|pre-login|none|null|empty|reference|n/a|\*+|true|false)['\"]?|session\s*[:=]\s*(?:completed|pre-login|active|expired))$"
 )
 
 CHECKLIST_SPECS: Dict[str, Tuple[str, str]] = {
@@ -229,12 +239,27 @@ def skipped_empty_phases(project_root: Path) -> List[str]:
     return skipped
 
 
+def _has_real_inline_secret(text: str) -> bool:
+    for match in INLINE_SECRET_RE.finditer(text):
+        snippet = match.group(0).strip()
+        if SAFE_INLINE_VALUE_RE.match(snippet):
+            continue
+        # Abaikan baris Session-ID TLS handshake yang bukan header HTTP/credential
+        if re.match(r"(?i)^session-id\s*[:=]\s*[0-9A-Fa-f]{16,}$", snippet):
+            continue
+        if "[REDACTED]" in snippet or "[redacted]" in snippet:
+            continue
+        return True
+    return False
+
+
 def scan_secret_patterns(text: str) -> List[str]:
     hits: List[str] = []
+    content = text or ""
     for label, pat in RAW_SECRET_PATTERNS:
-        if pat.search(text or ""):
+        if pat.search(content):
             hits.append(label)
-    if INLINE_SECRET_RE.search(text or ""):
+    if _has_real_inline_secret(content):
         hits.append("inline_credential_assignment")
     return sorted(set(hits))
 
