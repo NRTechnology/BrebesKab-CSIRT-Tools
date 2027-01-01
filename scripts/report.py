@@ -10,8 +10,8 @@ Template:
     <repo_root>/reports/templates/template.docx
 
 Template tags:
-    {{BODYREPORT}}       → isi laporan utama
-    {{LAMPIRANREPORT}}   → isi seluruh lampiran
+    {{BODYREPORT}}       -> isi laporan utama (termasuk pernyataan aman/tidak aman & reasoning)
+    {{LAMPIRANREPORT}}   -> isi seluruh lampiran (setelah pernyataan keputusan & sign-off)
 
 Primary inputs:
     .runtime/active-project.yaml
@@ -19,6 +19,9 @@ Primary inputs:
     <project_root>/23-final-sign-off/evidence.yaml   (fallback)
     <project_root>/23-final-sign-off/report-prompt.md
     <project_root>/23-final-sign-off/chatgpt-recommendation.yaml (optional)
+
+Optional non-sensitive developer locator inputs (if present in 23-final-sign-off):
+    finding-locations.json / checklist-locations.json -> {"07-003": {"area": "Authz", "route_hint": "...", "owner": "..."}}
 
 Design principles:
 - Evidence is the source of truth.
@@ -28,11 +31,6 @@ Design principles:
 - Missing recommendation file or Gemini API failure does not prevent report generation.
 - Dates/statuses are not invented from the report generation timestamp.
 - The report is deterministic and suitable for repeatable generation.
-
-Requirements:
-    Python 3.10+
-    PyYAML
-    python-docx
 """
 
 from __future__ import annotations
@@ -67,7 +65,7 @@ except ImportError:
     raise SystemExit(2)
 
 
-SCRIPT_VERSION = "1.5.0"
+SCRIPT_VERSION = "1.7.1"
 
 ACTIVE_PROJECT_RELATIVE = Path(".runtime") / "active-project.yaml"
 FINAL_DIRNAME = "23-final-sign-off"
@@ -97,15 +95,38 @@ VALID_RECOMMENDATION_STATUSES = {
 TABLE_FONT_SIZE = 8
 BODY_FONT_SIZE = 9.5
 SMALL_FONT_SIZE = 8
-TITLE_FONT_SIZE = 25
-H1_FONT_SIZE = 17
-H2_FONT_SIZE = 13
-H3_FONT_SIZE = 11
+TITLE_FONT_SIZE = 24
+H1_FONT_SIZE = 16
+H2_FONT_SIZE = 12.5
+H3_FONT_SIZE = 10.5
 
-MARGIN_TOP = 0.72
+MARGIN_TOP = 0.7
 MARGIN_BOTTOM = 0.65
-MARGIN_LEFT = 0.72
-MARGIN_RIGHT = 0.72
+MARGIN_LEFT = 0.7
+MARGIN_RIGHT = 0.7
+
+PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z0-9_]+\}")
+DEFAULT_SIGN_PLACEHOLDERS: dict[str, str] = {
+    "${tanggal_naskah}": "[Tanggal Naskah]",
+    "${ttd_pengirim1}": "",
+    "${nama_pengirim1}": "[Nama Penyusun]",
+    "${nip_pengirim1}": "[NIP Penyusun]",
+    "${ttd_pengirim2}": "",
+    "${nama_pengirim2}": "[Nama Kepala Bidang]",
+    "${nip_pengirim2}": "[NIP Kepala Bidang]",
+}
+
+PHASE_DOMAIN_HINTS: dict[str, tuple[str, str]] = {
+    "01": ("Persiapan & Scope", "Konfigurasi proyek, target, dan batas lingkungan."),
+    "02": ("Recon & Exposure", "Header HTTP, fingerprinting, dan jejak aset publik."),
+    "03": ("Transport & TLS", "Reverse proxy Nginx, redirect HTTP->HTTPS, sertifikat, dan header keamanan."),
+    "04": ("Konten & Endpoint", "Routing aplikasi, handler endpoint, dan status respons."),
+    "05": ("Input & Validasi", "Validasi parameter, upload, dan penanganan input."),
+    "06": ("Autentikasi", "Alur login, kredensial, dan proteksi brute-force."),
+    "07": ("Otorisasi & Akses Data", "Kontrol akses objek/record, middleware peran, dan query berbasis tenant/user."),
+    "08": ("Manajemen Sesi & Cookie", "Atribut cookie (HttpOnly/Secure/SameSite), timeout, dan sesi konkuren."),
+    "09": ("Konfigurasi & Error Handling", "Pesan galat, mode debug, dan hardening server."),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +149,7 @@ def _default_gemini_model(advisor: Any) -> str:
         val = getattr(advisor, "DEFAULT_MODEL", None)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    return "gemini-2.5-flash"
+    return "gemini-3.5-flash-lite"
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +184,7 @@ def clean_multiline(value: Any) -> str:
 def truncate_with_marker(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    return text[:limit].rstrip() + " … [truncated]"
+    return text[:limit].rstrip() + " ... [ringkas]"
 
 
 def first_nonempty(*values: Any, default: str = "—") -> str:
@@ -180,6 +201,295 @@ def normalize_relpath(value: Any) -> str:
     if value is None:
         return ""
     return str(value).replace("\\", "/").lstrip("./")
+
+
+def normalize_checklist_id(raw_id: Any) -> str:
+    text = str(raw_id or "").strip()
+    m = re.fullmatch(r"0?(\d+)-(\d+)", text)
+    if not m:
+        return text
+    return f"{int(m.group(1)):02d}-{int(m.group(2)):03d}"
+
+
+def _parse_obs_dict(obs: Any) -> dict[str, Any] | None:
+    if isinstance(obs, dict):
+        return obs
+    if isinstance(obs, str):
+        s = obs.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def format_observation_summary(obs: Any, *, max_len: int = 280) -> str:
+    if obs is None or obs == "":
+        return "—"
+    parsed = _parse_obs_dict(obs)
+    if parsed is None:
+        text = re.sub(r"\s+", " ", str(obs)).strip()
+        return truncate_with_marker(text, max_len)
+
+    parts: list[str] = []
+    if "result" in parsed:
+        parts.append(f"hasil={parsed['result']}")
+    elif "status" in parsed:
+        parts.append(f"status={parsed['status']}")
+    if "classification" in parsed:
+        parts.append(f"klasifikasi={parsed['classification']}")
+
+    validity = parsed.get("validity")
+    if isinstance(validity, dict):
+        v_status = validity.get("status")
+        not_after = validity.get("not_after")
+        if v_status or not_after:
+            parts.append(f"tls={v_status or '-'} (exp {not_after or '-'})")
+
+    if "redirects_to_https" in parsed:
+        parts.append(f"redirect_https={parsed['redirects_to_https']}")
+    if "final_url" in parsed:
+        parts.append(f"url={parsed['final_url']}")
+
+    for key in ("note", "summary", "statement", "reason"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+            break
+
+    if not parts:
+        compact = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        return truncate_with_marker(compact, max_len)
+
+    joined = " | ".join(re.sub(r"\s+", " ", p).strip() for p in parts)
+    return truncate_with_marker(joined, max_len)
+
+
+def deduplicate_checklists(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in items:
+        raw_id = safe_text(item.get("checklist_id") or item.get("id"), "")
+        norm_id = normalize_checklist_id(raw_id) or raw_id
+        if norm_id not in merged:
+            copy_item = dict(item)
+            copy_item["checklist_id"] = norm_id
+            copy_item["id"] = norm_id
+            merged[norm_id] = copy_item
+            order.append(norm_id)
+            continue
+
+        cur = merged[norm_id]
+        cur_obs = str(cur.get("observation") or "").strip()
+        new_obs = str(item.get("observation") or "").strip()
+        if (not cur_obs or cur_obs in {"—", "not-reported"}) and new_obs and new_obs not in {"—", "not-reported"}:
+            cur["observation"] = item.get("observation")
+        if str(cur.get("status") or "").strip() in {"", "—", "not-reported"} and str(item.get("status") or "").strip() not in {"", "—"}:
+            cur["status"] = item.get("status")
+        cur["finding"] = bool(cur.get("finding")) or bool(item.get("finding"))
+        cur["requires_review"] = bool(cur.get("requires_review")) or bool(item.get("requires_review"))
+
+    return [merged[k] for k in order]
+
+
+def load_optional_location_map(project_root: Path) -> dict[str, dict[str, str]]:
+    """Load optional non-sensitive developer locator map if present."""
+    final_dir = project_root / FINAL_DIRNAME
+    candidates = [
+        final_dir / "finding-locations.json",
+        final_dir / "checklist-locations.json",
+        final_dir / "finding-locations.yaml",
+    ]
+    out: dict[str, dict[str, str]] = {}
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig")) if path.suffix == ".json" else yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for key, val in raw.items():
+            norm_key = normalize_checklist_id(key) or str(key).strip()
+            if isinstance(val, dict):
+                out[norm_key] = {
+                    "area": safe_text(val.get("area") or val.get("module") or val.get("menu"), ""),
+                    "route_hint": safe_text(val.get("route_hint") or val.get("endpoint_group") or val.get("controller"), ""),
+                    "owner": safe_text(val.get("owner") or val.get("team"), ""),
+                }
+            elif isinstance(val, str) and val.strip():
+                out[norm_key] = {"area": val.strip(), "route_hint": "", "owner": ""}
+    return out
+
+
+def infer_checklist_location(
+    cid: str,
+    item: dict[str, Any] | None = None,
+    loc_map: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
+    """Return safe, non-exploitative location hints for developers."""
+    norm_id = normalize_checklist_id(cid)
+    loc_map = loc_map or {}
+    if norm_id in loc_map:
+        entry = dict(loc_map[norm_id])
+    else:
+        entry = {"area": "", "route_hint": "", "owner": ""}
+
+    prefix = norm_id.split("-")[0] if "-" in norm_id else norm_id
+    domain_name, dev_focus = PHASE_DOMAIN_HINTS.get(
+        prefix,
+        ("Area Checklist Umum", "Periksa konfigurasi & handler terkait pada proyek."),
+    )
+    if not entry.get("area"):
+        entry["area"] = domain_name
+    if not entry.get("route_hint"):
+        refs = []
+        if isinstance(item, dict):
+            for k in ("evidence_files", "source_files", "files", "artifacts"):
+                vals = item.get(k)
+                if isinstance(vals, list):
+                    refs.extend(normalize_relpath(x) for x in vals if normalize_relpath(x))
+        entry["route_hint"] = ", ".join(refs[:2]) if refs else f"Belum dipetakan di evidence.json (fokus: {dev_focus})"
+    if not entry.get("owner"):
+        entry["owner"] = "Infra / Proxy" if prefix in {"02", "03", "09"} else ("Backend / Auth" if prefix in {"06", "07", "08"} else "App / QA")
+    return entry
+
+
+def build_evidence_locator_rows(
+    checklists: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    loc_map: dict[str, dict[str, str]] | None = None,
+) -> list[list[str]]:
+    """Build concise, non-exploitative evidence & location rows for developers."""
+    by_id = {checklist_id(item): item for item in checklists}
+    prioritized_ids = ["03-006", "07-003", "07-005", "07-006", "08-001", "08-006"]
+    rows: list[list[str]] = []
+    seen: set[str] = set()
+
+    for cid in prioritized_ids:
+        item = by_id.get(cid)
+        if not item:
+            continue
+        loc = infer_checklist_location(cid, item, loc_map)
+        obs_dict = _parse_obs_dict(item.get("observation"))
+        if cid == "03-006" and isinstance(obs_dict, dict) and obs_dict.get("redirects_to_https") is False:
+            proof = "HTTP merespons tanpa redirect 301/308 ke HTTPS (cek vhost/reverse proxy)."
+        else:
+            proof = format_observation_summary(item.get("observation"), max_len=140)
+        rows.append([
+            cid,
+            loc["area"],
+            loc["owner"],
+            loc["route_hint"],
+            f"status={checklist_status(item)} | {proof}",
+            "Bagian 4, 5, 7 & Lampiran A/D",
+        ])
+        seen.add(cid)
+
+    # Ringkasan temuan terkonfirmasi (tanpa mengekspos payload/eksploitasi)
+    finding_ids = [
+        first_nonempty(f.get("id"), f.get("finding_id"), default=f"F-{i:03d}")
+        for i, f in enumerate(findings, start=1)
+    ]
+    if finding_ids:
+        rng = f"{finding_ids[0]} s.d. {finding_ids[-1]}" if len(finding_ids) > 1 else finding_ids[0]
+        rows.append([
+            rng,
+            "Temuan Terkonfirmasi",
+            "Backend / Infra",
+            "Belum ada pemetaan menu/rute per-ID di evidence.json (opsional: finding-locations.json).",
+            f"{len(findings)} catatan berstatus confirmed; cek metadata/lampiran artefak proyek.",
+            "Bagian 6 & Lampiran B",
+        ])
+
+    # Ringkasan item belum lengkap / partial
+    partial_ids = [checklist_id(i) for i in sort_checklists(checklists) if checklist_id(i) not in seen and checklist_status(i).lower() in {"partial", "incomplete"}]
+    if partial_ids:
+        rows.append([
+            ", ".join(partial_ids[:6]) + ("..." if len(partial_ids) > 6 else ""),
+            "Cakupan Partial / Fase Lanjutan",
+            "QA / Ops",
+            "Status server/fase lanjutan tertunda (maintenance); cek log job/runner.",
+            f"{len(partial_ids)} checklist belum tuntas.",
+            "Bagian 4, 11 & 13",
+        ])
+
+    return rows
+
+
+def build_security_verdict(
+    evidence: dict[str, Any],
+    metrics: dict[str, Any],
+    checklists: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+) -> dict[str, str]:
+    project_metadata = evidence.get("project_metadata") if isinstance(evidence.get("project_metadata"), dict) else {}
+    assessment_meta = project_metadata.get("assessment.yaml") if isinstance(project_metadata.get("assessment.yaml"), dict) else {}
+    meta_status = str(assessment_meta.get("status") or "").strip()
+
+    agg = evidence.get("aggregate") if isinstance(evidence.get("aggregate"), dict) else {}
+    agg_counts = agg.get("high_level_counts") if isinstance(agg.get("high_level_counts"), dict) else {}
+    agg_inc = agg_counts.get("incomplete_checklists")
+    rec_inc = int(metrics.get("incomplete", 0) or 0)
+
+    findings_count = len(findings)
+    review_count = int(metrics.get("review", 0) or 0)
+    partial_count = int(metrics.get("partial", 0) or 0)
+    incomplete_count = rec_inc
+
+    reasons: list[str] = []
+    if findings_count > 0:
+        reasons.append(
+            f"Terdapat {findings_count} catatan temuan terkonfirmasi (F-001 s.d. F-{findings_count:03d}; "
+            "rincian di Bagian 6, bukti ringkas di tabel Peta Bukti) yang belum seluruhnya tertutup bukti remediasi."
+        )
+    if review_count > 0:
+        reasons.append(
+            f"Terdapat {review_count} record tinjauan/belum lengkap (lihat Bagian 7 & Lampiran D) "
+            "yang memerlukan validasi manual."
+        )
+    if partial_count > 0 or incomplete_count > 0:
+        reasons.append(
+            f"Cakupan belum tuntas (partial={partial_count}, belum lengkap={incomplete_count}; "
+            "cek Bagian 4 & 13); fase lanjutan masih tertunda/maintenance."
+        )
+    if meta_status and meta_status.lower() not in {"completed", "complete", "closed"}:
+        reasons.append(f"Status metadata assessment masih '{meta_status}', belum selaras dengan checklist selesai.")
+    if agg_inc is not None and str(agg_inc).isdigit() and int(agg_inc) != rec_inc:
+        reasons.append(f"Selisih hitungan incomplete: aggregate={agg_inc} vs record={rec_inc} (Bagian 13).")
+
+    http_no_redirect = False
+    for item in checklists:
+        if normalize_checklist_id(item.get("checklist_id") or item.get("id")) == "03-006":
+            obs_dict = _parse_obs_dict(item.get("observation"))
+            if isinstance(obs_dict, dict) and obs_dict.get("redirects_to_https") is False:
+                http_no_redirect = True
+                break
+    if http_no_redirect:
+        reasons.append("Transport 03-006: layanan HTTP masih merespons tanpa redirect ke HTTPS (cek konfigurasi Nginx/proxy).")
+
+    if findings_count > 0 or review_count > 0 or partial_count > 0 or incomplete_count > 0 or http_no_redirect:
+        verdict = "BELUM AMAN — PERLU PERBAIKAN & RETEST"
+        fill = "FDECEA"
+    else:
+        verdict = "BELUM DAPAT DINYATAKAN AMAN — PERLU KONFIRMASI KELENGKAPAN"
+        fill = "FFF8E1"
+
+    reasoning = (
+        "Alasan: " + " ".join(reasons)
+        if reasons
+        else "Alasan: Tidak ada temuan terkonfirmasi, namun kelengkapan cakupan akhir belum diverifikasi untuk sign-off."
+    )
+    condition = (
+        "Syarat sign-off aman: selesaikan bukti remediasi & verifikasi aman pada area 03-006 (redirect HTTPS), "
+        "07-003/07-005/07-006 (kontrol akses data/otorisasi), 08-001/08-006 (cookie & sesi), tuntaskan item "
+        "partial/fase lanjutan, sinkronkan metadata/aggregate, lalu dokumentasikan hasil retest."
+    )
+    return {"verdict": verdict, "reasoning": reasoning, "condition": condition, "fill": fill}
 
 
 def sha256_file(path: Path) -> str:
@@ -229,7 +539,7 @@ def ensure_dir(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Active project
+# Active project & evidence loading
 # ---------------------------------------------------------------------------
 
 def find_repo_root(start: Path) -> Path:
@@ -244,107 +554,63 @@ def load_active_project(repo_root: Path) -> dict[str, Any]:
     path = repo_root / ACTIVE_PROJECT_RELATIVE
     if not path.is_file():
         raise FileNotFoundError(f"Active project file not found: {path}")
-
     data = load_yaml(path)
     if not data:
         raise ValueError(f"Active project file is empty: {path}")
-
     project = data.get("project")
     nested = project if isinstance(project, dict) else {}
-
-    project_id = first_nonempty(
-        data.get("project_id"),
-        data.get("id"),
-        nested.get("project_id"),
-        nested.get("id"),
-        default="",
-    )
-
-    project_path = first_nonempty(
-        data.get("project_path"),
-        data.get("path"),
-        data.get("root"),
-        data.get("project_root"),
-        nested.get("project_path"),
-        nested.get("path"),
-        nested.get("root"),
-        nested.get("project_root"),
-        default="",
-    )
-
     return {
         "path": path,
         "raw": data,
-        "project_id": project_id,
-        "project_path": project_path,
+        "project_id": first_nonempty(data.get("project_id"), data.get("id"), nested.get("project_id"), nested.get("id"), default=""),
+        "project_path": first_nonempty(
+            data.get("project_path"), data.get("path"), data.get("root"), data.get("project_root"),
+            nested.get("project_path"), nested.get("path"), nested.get("root"), nested.get("project_root"),
+            default="",
+        ),
     }
 
 
-def resolve_project_root(
-    repo_root: Path,
-    active: dict[str, Any],
-    explicit_project_root: str | None = None,
-) -> Path:
+def resolve_project_root(repo_root: Path, active: dict[str, Any], explicit_project_root: str | None = None) -> Path:
     if explicit_project_root:
         candidate = Path(explicit_project_root).expanduser()
-        if not candidate.is_absolute():
-            candidate = repo_root / candidate
-        return candidate.resolve()
-
+        return (candidate if candidate.is_absolute() else repo_root / candidate).resolve()
     project_path = active.get("project_path", "")
     if project_path:
         candidate = Path(project_path).expanduser()
-        if not candidate.is_absolute():
-            candidate = repo_root / candidate
-        return candidate.resolve()
-
+        return (candidate if candidate.is_absolute() else repo_root / candidate).resolve()
     project_id = active.get("project_id", "")
     if project_id:
         return (repo_root / "projects" / project_id).resolve()
-
     raise ValueError("active-project.yaml must contain project_id or project_path.")
 
-
-# ---------------------------------------------------------------------------
-# Evidence loading / normalization
-# ---------------------------------------------------------------------------
 
 def load_evidence(project_root: Path) -> tuple[dict[str, Any], Path]:
     final_dir = project_root / FINAL_DIRNAME
     json_path = final_dir / EVIDENCE_JSON
     yaml_path = final_dir / EVIDENCE_YAML
-
     if json_path.is_file():
         data = load_json(json_path)
         if not isinstance(data, dict):
             raise ValueError(f"Evidence JSON is not an object: {json_path}")
         return data, json_path
-
     if yaml_path.is_file():
         data = load_yaml(yaml_path)
         if not isinstance(data, dict):
             raise ValueError(f"Evidence YAML is not an object: {yaml_path}")
         return data, yaml_path
-
     raise FileNotFoundError(f"Neither {json_path} nor {yaml_path} exists.")
 
 
 def _bool_any(values: Any) -> bool:
-    return any(
-        value is True or str(value).strip().lower() == "true"
-        for value in listify(values)
-    )
+    return any(value is True or str(value).strip().lower() == "true" for value in listify(values))
 
 
 def _first_status(values: Any) -> str:
     vals = [str(x).strip() for x in listify(values) if str(x).strip()]
     if not vals:
         return "—"
-    preferred = (
-        "completed", "complete", "passed", "pass", "closed",
-        "partial", "incomplete", "in-progress", "in_progress",
-        "failed", "review", "requires_review",
-    )
+    preferred = ("completed", "complete", "passed", "pass", "closed", "partial", "incomplete", "in-progress", "in_progress", "failed", "review", "requires_review")
     lowered = {x.lower(): x for x in vals}
     for wanted in preferred:
         if wanted in lowered:
@@ -365,27 +631,18 @@ def _first_assessment_result(values: Any) -> Any:
 _CHECKLIST_DEF_CACHE: dict[str, dict[str, dict[str, str]]] = {}
 
 
-def load_checklist_definition_map(
-    project_root: Path | None, evidence: dict[str, Any] | None = None
-) -> dict[str, dict[str, str]]:
+def load_checklist_definition_map(project_root: Path | None, evidence: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
     cache_key = str(project_root.resolve()) if project_root is not None else "__no_root__"
     if project_root is not None and cache_key in _CHECKLIST_DEF_CACHE:
         return _CHECKLIST_DEF_CACHE[cache_key]
 
     data_sources: list[tuple[str, dict[str, Any]]] = []
-    excluded_parts = {
-        ".git", ".runtime", "evidence", "scans", "20-evidence-validation",
-        "21-finding-review", "22-retest", "23-final-sign-off",
-        "report", "findings", "retest", "scoring", "timeline",
-    }
-
+    excluded_parts = {".git", ".runtime", "evidence", "scans", "20-evidence-validation", "21-finding-review", "22-retest", "23-final-sign-off", "report", "findings", "retest", "scoring", "timeline"}
     if project_root is not None:
         candidates = [project_root / "checklist.yaml"]
         prep_dir = project_root / "01-preparation"
         if prep_dir.is_dir():
-            for candidate in sorted(prep_dir.rglob("*checklist*.yaml")) + sorted(prep_dir.rglob("*checklist*.yml")):
-                if candidate not in candidates:
-                    candidates.append(candidate)
+            candidates.extend(sorted(prep_dir.rglob("*checklist*.yaml")) + sorted(prep_dir.rglob("*checklist*.yml")))
         if project_root.is_dir():
             for pattern in ("*.yaml", "*.yml"):
                 for candidate in sorted(project_root.glob(pattern)):
@@ -402,314 +659,186 @@ def load_checklist_definition_map(
                         continue
                     if candidate not in candidates:
                         candidates.append(candidate)
-
         for candidate in candidates:
-            if not candidate.is_file():
-                continue
-            try:
-                parsed = load_yaml(candidate)
-            except Exception:
-                continue
-            if isinstance(parsed, dict):
-                data_sources.append((str(candidate), parsed))
+            if candidate.is_file():
+                try:
+                    parsed = load_yaml(candidate)
+                    if isinstance(parsed, dict):
+                        data_sources.append((str(candidate), parsed))
+                except Exception:
+                    continue
 
     if isinstance(evidence, dict):
-        project_metadata = evidence.get("project_metadata")
-        if isinstance(project_metadata, dict):
-            embedded = project_metadata.get("checklist.yaml") or project_metadata.get("checklist")
+        pm = evidence.get("project_metadata")
+        if isinstance(pm, dict):
+            embedded = pm.get("checklist.yaml") or pm.get("checklist")
             if isinstance(embedded, dict):
                 data_sources.append(("evidence.project_metadata.checklist.yaml", embedded))
 
     result: dict[str, dict[str, str]] = {}
-    if not data_sources:
-        return result
-
     id_pattern = re.compile(r"^\d{1,2}-\d{3}$")
     title_keys = ("name", "title", "checklist_name", "label", "display_name")
-    aspect_keys = (
-        "objective", "purpose", "description", "test_objective",
-        "testing_objective", "what_to_test", "test_scope", "scope",
-        "verification", "verification_steps", "test_steps", "checks",
-        "test", "assessment", "summary", "details",
-    )
+    aspect_keys = ("objective", "purpose", "description", "test_objective", "testing_objective", "what_to_test", "test_scope", "scope", "verification", "verification_steps", "test_steps", "checks", "test", "assessment", "summary", "details")
 
-    def scalar_text(value: Any) -> str:
-        if value is None or isinstance(value, (dict, list)):
-            return ""
-        return str(value).strip()
+    def scalar_text(v: Any) -> str:
+        return "" if v is None or isinstance(v, (dict, list)) else str(v).strip()
 
-    def text_value(value: Any) -> str:
-        if value is None:
+    def text_value(v: Any) -> str:
+        if v is None:
             return ""
-        if isinstance(value, str):
-            return value.strip()
-        if isinstance(value, (int, float, bool)):
-            return str(value)
-        if isinstance(value, list):
-            parts = [text_value(x) for x in value]
-            return "; ".join(x for x in parts if x)
-        if isinstance(value, dict):
-            parts = []
-            for key in aspect_keys:
-                if key in value:
-                    item = text_value(value[key])
+        if isinstance(v, str):
+            return v.strip()
+        if isinstance(v, (int, float, bool)):
+            return str(v)
+        if isinstance(v, list):
+            return "; ".join(x for x in (text_value(i) for i in v) if x)
+        if isinstance(v, dict):
+            parts: list[str] = []
+            for k in aspect_keys:
+                if k in v:
+                    item = text_value(v[k])
                     if item and item not in parts:
                         parts.append(item)
             return "; ".join(parts)
-        return str(value).strip()
+        return str(v).strip()
 
     def walk(value: Any, parent_key: str = "") -> None:
         if isinstance(value, dict):
-            key_id = parent_key if id_pattern.fullmatch(str(parent_key)) else ""
-            field_id = first_nonempty(
-                value.get("id"), value.get("checklist_id"),
-                value.get("checklistId"), value.get("check_id"),
-                default="",
-            )
-            cid = str(field_id) if id_pattern.fullmatch(str(field_id)) else key_id
-
-            title = ""
-            for key in title_keys:
-                candidate = scalar_text(value.get(key))
-                if candidate:
-                    title = candidate
-                    break
-
-            aspect_parts = []
-            for key in aspect_keys:
-                if key in value:
-                    candidate = text_value(value.get(key))
-                    if candidate and candidate not in aspect_parts:
-                        aspect_parts.append(candidate)
-            aspect = "; ".join(aspect_parts)
-
+            norm_parent = normalize_checklist_id(parent_key)
+            key_id = norm_parent if id_pattern.fullmatch(norm_parent) else ""
+            field_id = normalize_checklist_id(first_nonempty(value.get("id"), value.get("checklist_id"), value.get("checklistId"), value.get("check_id"), default=""))
+            cid = field_id if id_pattern.fullmatch(field_id) else key_id
+            title = next((scalar_text(value.get(k)) for k in title_keys if scalar_text(value.get(k))), "")
+            aspect_parts: list[str] = []
+            for k in aspect_keys:
+                if k in value:
+                    cand = text_value(value[k])
+                    if cand and cand not in aspect_parts:
+                        aspect_parts.append(cand)
             if cid:
-                current = result.setdefault(cid, {})
-                if title and (not current.get("title") or current["title"] == cid):
-                    current["title"] = title
-                if aspect and not current.get("aspect"):
-                    current["aspect"] = aspect
-
-            for key, child in value.items():
-                walk(child, str(key))
+                cur = result.setdefault(cid, {})
+                if title and (not cur.get("title") or cur["title"] == cid):
+                    cur["title"] = title
+                if aspect_parts and not cur.get("aspect"):
+                    cur["aspect"] = "; ".join(aspect_parts)
+            for k, child in value.items():
+                walk(child, str(k))
         elif isinstance(value, list):
             for child in value:
                 walk(child, parent_key)
 
-    for _source_name, source_data in data_sources:
-        walk(source_data)
-
+    for _src, data in data_sources:
+        walk(data)
     if project_root is not None:
         _CHECKLIST_DEF_CACHE[cache_key] = result
     return result
 
 
-def _normalize_checklist_record(
-    record: dict[str, Any],
-    title_map: dict[str, str],
-    definition_map: dict[str, dict[str, str]] | None = None,
-) -> dict[str, Any]:
-    cid = first_nonempty(record.get("checklist_id"), record.get("id"), default="")
-    statuses = listify(record.get("statuses"))
-    assessment_results = listify(record.get("assessment_results"))
-    findings = listify(record.get("findings"))
-    reviews = listify(record.get("requires_review"))
-    metrics = record.get("metrics")
-    if not isinstance(metrics, dict):
-        metrics = {}
-
-    result = _first_assessment_result(assessment_results)
-    if isinstance(result, dict):
-        observation = json.dumps(result, ensure_ascii=False, sort_keys=True)
-    else:
-        observation = safe_text(result, "")
-
+def _normalize_checklist_record(record: dict[str, Any], title_map: dict[str, str], definition_map: dict[str, dict[str, str]] | None = None) -> dict[str, Any]:
+    cid = normalize_checklist_id(first_nonempty(record.get("checklist_id"), record.get("id"), default=""))
+    result = _first_assessment_result(listify(record.get("assessment_results")))
+    observation = json.dumps(result, ensure_ascii=False, sort_keys=True) if isinstance(result, dict) else safe_text(result, "")
     definition_map = definition_map or {}
     definition = definition_map.get(cid, {})
     record_title = first_nonempty(record.get("title"), record.get("name"), record.get("checklist"), default="")
-    is_generic_title = bool(re.fullmatch(r"(Daftar Periksa|Checklist)\s+\d{1,2}-\d{3}", record_title, re.I))
-    title = first_nonempty(
-        definition.get("title") if is_generic_title or not record_title else record_title,
-        title_map.get(cid),
-        definition.get("title"),
-        record_title,
-        default=f"Daftar Periksa {cid}",
-    )
+    is_generic = bool(re.fullmatch(r"(Daftar Periksa|Checklist)\s+\d{1,2}-\d{3}", record_title, re.I))
+    title = first_nonempty(definition.get("title") if is_generic or not record_title else record_title, title_map.get(cid), definition.get("title"), record_title, default=f"Daftar Periksa {cid}")
     aspect = first_nonempty(
-        record.get("aspect"), record.get("objective"), record.get("purpose"),
-        record.get("test_objective"), record.get("testing_objective"),
-        record.get("what_to_test"), record.get("test_scope"), record.get("description"),
-        record.get("verification"), record.get("test_steps"), record.get("checks"),
-        definition.get("aspect"),
-        default="",
+        record.get("aspect"), record.get("objective"), record.get("purpose"), record.get("test_objective"),
+        record.get("testing_objective"), record.get("what_to_test"), record.get("test_scope"), record.get("description"),
+        record.get("verification"), record.get("test_steps"), record.get("checks"), definition.get("aspect"), default="",
     )
-
     normalized = dict(record)
     normalized.update({
-        "id": cid,
-        "checklist_id": cid,
-        "title": title,
-        "scope_description": aspect,
+        "id": cid, "checklist_id": cid, "title": title, "scope_description": aspect,
         "name": first_nonempty(record.get("name"), title_map.get(cid), default=f"Checklist {cid}"),
-        "status": _first_status(statuses),
-        "assessment_result": result,
-        "observation": observation,
-        "finding": _bool_any(findings),
-        "requires_review": _bool_any(reviews),
-        "metrics": metrics,
+        "status": _first_status(listify(record.get("statuses"))),
+        "assessment_result": result, "observation": observation,
+        "finding": _bool_any(listify(record.get("findings"))),
+        "requires_review": _bool_any(listify(record.get("requires_review"))),
+        "metrics": record.get("metrics") if isinstance(record.get("metrics"), dict) else {},
     })
     return normalized
 
 
-def extract_checklists(
-    evidence: dict[str, Any],
-    project_root: Path | None = None,
-) -> list[dict[str, Any]]:
+def extract_checklists(evidence: dict[str, Any], project_root: Path | None = None) -> list[dict[str, Any]]:
     definition_map = load_checklist_definition_map(project_root, evidence=evidence)
-    title_map = {
-        cid: details["title"]
-        for cid, details in definition_map.items()
-        if details.get("title")
-    }
+    title_map = {cid: d["title"] for cid, d in definition_map.items() if d.get("title")}
+    raw_items: list[dict[str, Any]] = []
 
-    aggregate = evidence.get("aggregate")
-    if isinstance(aggregate, dict):
-        candidate = aggregate.get("checklists")
-        if isinstance(candidate, dict):
-            records = []
-            for key, value in candidate.items():
-                if isinstance(value, dict):
-                    item = dict(value)
-                    item.setdefault("checklist_id", key)
-                    records.append(_normalize_checklist_record(item, title_map, definition_map))
-            if records:
-                return records
-        elif isinstance(candidate, list):
-            return [_normalize_checklist_record(x, title_map, definition_map) for x in candidate if isinstance(x, dict)]
+    agg = evidence.get("aggregate")
+    if isinstance(agg, dict):
+        cand = agg.get("checklists")
+        if isinstance(cand, dict):
+            for k, v in cand.items():
+                if isinstance(v, dict):
+                    item = dict(v)
+                    item.setdefault("checklist_id", k)
+                    raw_items.append(_normalize_checklist_record(item, title_map, definition_map))
+        elif isinstance(cand, list):
+            raw_items = [_normalize_checklist_record(x, title_map, definition_map) for x in cand if isinstance(x, dict)]
 
-    candidates = [
-        evidence.get("checklists"),
-        evidence.get("checklist"),
-        deep_get(evidence, "assessment.checklists"),
-        deep_get(evidence, "results.checklists"),
-        deep_get(evidence, "data.checklists"),
-    ]
-    for candidate in candidates:
-        if isinstance(candidate, list):
-            return [_normalize_checklist_record(x, title_map, definition_map) for x in candidate if isinstance(x, dict)]
-        if isinstance(candidate, dict):
-            result = []
-            for key, value in candidate.items():
-                if isinstance(value, dict):
-                    item = dict(value)
-                    item.setdefault("checklist_id", key)
-                    result.append(_normalize_checklist_record(item, title_map, definition_map))
-            if result:
-                return result
-    return []
+    if not raw_items:
+        for cand in (evidence.get("checklists"), evidence.get("checklist"), deep_get(evidence, "assessment.checklists"), deep_get(evidence, "results.checklists"), deep_get(evidence, "data.checklists")):
+            if isinstance(cand, list):
+                raw_items = [_normalize_checklist_record(x, title_map, definition_map) for x in cand if isinstance(x, dict)]
+                break
+            if isinstance(cand, dict):
+                raw_items = [_normalize_checklist_record(dict(v, checklist_id=k), title_map, definition_map) for k, v in cand.items() if isinstance(v, dict)]
+                if raw_items:
+                    break
+
+    return deduplicate_checklists(raw_items)
 
 
 def extract_source_files(evidence: dict[str, Any]) -> list[dict[str, Any]]:
     for path in ("source_files", "sources", "evidence_index", "files", "source_inventory"):
-        candidate = evidence.get(path)
-        if isinstance(candidate, list):
-            return [x for x in candidate if isinstance(x, dict)]
-        if isinstance(candidate, dict):
-            result: list[dict[str, Any]] = []
-            for key, value in candidate.items():
-                if isinstance(value, dict):
-                    item = dict(value)
-                    item.setdefault("path", key)
-                    result.append(item)
-                else:
-                    result.append({"path": key, "value": value})
-            if result:
-                return result
+        cand = evidence.get(path)
+        if isinstance(cand, list):
+            return [x for x in cand if isinstance(x, dict)]
+        if isinstance(cand, dict):
+            return [dict(v, path=k) if isinstance(v, dict) else {"path": k, "value": v} for k, v in cand.items()]
     return []
 
 
 def extract_findings(evidence: dict[str, Any]) -> list[dict[str, Any]]:
-    aggregate = evidence.get("aggregate")
-    candidates = []
-    if isinstance(aggregate, dict):
-        candidates.append(aggregate.get("findings"))
-    candidates.extend([
-        evidence.get("findings"),
-        evidence.get("confirmed_findings"),
-        evidence.get("security_findings"),
-    ])
-    for candidate in candidates:
-        if isinstance(candidate, list):
-            return [x for x in candidate if isinstance(x, dict)]
-        if isinstance(candidate, dict):
-            result = []
-            for key, value in candidate.items():
-                if isinstance(value, dict):
-                    item = dict(value)
-                    item.setdefault("id", key)
-                    result.append(item)
-                elif value:
-                    result.append({"id": key, "detail": value})
-            if result:
-                return result
+    agg = evidence.get("aggregate")
+    cands = [agg.get("findings") if isinstance(agg, dict) else None, evidence.get("findings"), evidence.get("confirmed_findings"), evidence.get("security_findings")]
+    for cand in cands:
+        if isinstance(cand, list):
+            return [x for x in cand if isinstance(x, dict)]
+        if isinstance(cand, dict):
+            return [dict(v, id=k) if isinstance(v, dict) else {"id": k, "detail": v} for k, v in cand.items() if v]
     return []
 
 
-def extract_project_metadata(
-    evidence: dict[str, Any],
-    active: dict[str, Any],
-    project_root: Path | None = None,
-) -> dict[str, Any]:
+def extract_project_metadata(evidence: dict[str, Any], active: dict[str, Any], project_root: Path | None = None) -> dict[str, Any]:
     project = evidence.get("project") if isinstance(evidence.get("project"), dict) else {}
     metadata = evidence.get("project_metadata") if isinstance(evidence.get("project_metadata"), dict) else {}
     assessment = metadata.get("assessment.yaml") if isinstance(metadata.get("assessment.yaml"), dict) else {}
     target_file = metadata.get("target.yaml") if isinstance(metadata.get("target.yaml"), dict) else {}
     target = target_file.get("target") if isinstance(target_file.get("target"), dict) else {}
-
-    scope_data = (
-        metadata.get("scope.yaml")
-        or metadata.get("scope")
-        or deep_get(evidence, "scope", "assessment.scope", "project.scope")
-    )
-    roe_data = (
-        metadata.get("rules-of-engagement.yaml")
-        or metadata.get("roe.yaml")
-        or metadata.get("rules_of_engagement")
-        or deep_get(evidence, "rules_of_engagement", "roe", "assessment.roe")
-    )
+    scope_data = metadata.get("scope.yaml") or metadata.get("scope") or deep_get(evidence, "scope", "assessment.scope", "project.scope")
+    roe_data = metadata.get("rules-of-engagement.yaml") or metadata.get("roe.yaml") or metadata.get("rules_of_engagement") or deep_get(evidence, "rules_of_engagement", "roe", "assessment.roe")
 
     if project_root is not None:
         if not scope_data:
-            for candidate in (
-                project_root / "scope.yaml",
-                project_root / "01-preparation" / "scope" / "scope.yaml",
-                project_root / "scope" / "scope.yaml",
-            ):
-                if candidate.is_file():
+            for cand in (project_root / "scope.yaml", project_root / "01-preparation" / "scope" / "scope.yaml", project_root / "scope" / "scope.yaml"):
+                if cand.is_file():
                     try:
-                        scope_data = load_yaml(candidate)
+                        scope_data = load_yaml(cand)
                         break
                     except Exception:
                         continue
         if not roe_data:
-            roe_candidates = [
-                project_root / "rules-of-engagement.yaml",
-                project_root / "roe.yaml",
-                project_root / "01-preparation" / "rules-of-engagement.yaml",
-                project_root / "01-preparation" / "roe.yaml",
-            ]
-            prep_dir = project_root / "01-preparation"
-            if prep_dir.is_dir():
-                roe_candidates.extend(sorted(prep_dir.rglob("*rules*engagement*.yaml")))
-                roe_candidates.extend(sorted(prep_dir.rglob("*roe*.yaml")))
-            seen: set[Path] = set()
-            for candidate in roe_candidates:
-                if candidate in seen:
-                    continue
-                seen.add(candidate)
-                if candidate.is_file():
+            roe_cands = [project_root / "rules-of-engagement.yaml", project_root / "roe.yaml", project_root / "01-preparation" / "rules-of-engagement.yaml", project_root / "01-preparation" / "roe.yaml"]
+            prep = project_root / "01-preparation"
+            if prep.is_dir():
+                roe_cands.extend(sorted(prep.rglob("*rules*engagement*.yaml")) + sorted(prep.rglob("*roe*.yaml")))
+            for cand in roe_cands:
+                if cand.is_file():
                     try:
-                        roe_data = load_yaml(candidate)
+                        roe_data = load_yaml(cand)
                         break
                     except Exception:
                         continue
@@ -732,20 +861,13 @@ def extract_project_metadata(
     }
 
 
-def extract_metrics(
-    evidence: dict[str, Any],
-    checklists: list[dict[str, Any]],
-    source_files: list[dict[str, Any]],
-    findings: list[dict[str, Any]],
-) -> dict[str, Any]:
+def extract_metrics(evidence: dict[str, Any], checklists: list[dict[str, Any]], source_files: list[dict[str, Any]], findings: list[dict[str, Any]]) -> dict[str, Any]:
     aggregate = evidence.get("aggregate") if isinstance(evidence.get("aggregate"), dict) else {}
     counts = aggregate.get("high_level_counts") if isinstance(aggregate.get("high_level_counts"), dict) else {}
-
     statuses = [checklist_status(x).strip().lower() for x in checklists]
     completed_statuses = {"completed", "complete", "passed", "pass", "closed"}
     incomplete_statuses = {"incomplete", "partial", "in-progress", "in_progress"}
-
-    computed: dict[str, Any] = {
+    return {
         "source_files": len(source_files),
         "checklists": len(checklists),
         "executed": sum(s in completed_statuses or s == "partial" for s in statuses),
@@ -755,144 +877,64 @@ def extract_metrics(
         "findings": len(findings),
         "checklists_with_finding": sum(checklist_finding(x) for x in checklists),
         "checklists_with_review_flag": sum(checklist_review(x) for x in checklists),
-        "review": sum(
-            checklist_review(x) or checklist_status(x).strip().lower() in {"review", "requires_review", "partial", "incomplete"}
-            for x in checklists
-        ),
+        "review": sum(checklist_review(x) or checklist_status(x).strip().lower() in {"review", "requires_review", "partial", "incomplete"} for x in checklists),
         "parse_errors": len(aggregate.get("parse_errors", [])) if isinstance(aggregate.get("parse_errors", []), list) else 0,
+        "aggregate_counts": counts,
     }
-
-    fallback_map = {
-        "source_files": "file_count",
-        "checklists": "checklist_count",
-        "executed": "executed_checklists",
-        "partial": "partial_checklists",
-        "completed": "completed_checklists",
-        "incomplete": "incomplete_checklists",
-        "checklists_with_finding": "checklists_with_finding_true",
-        "checklists_with_review_flag": "checklists_with_review_true",
-    }
-    for key, agg_key in fallback_map.items():
-        if computed[key] == 0 and not source_files and key == "source_files" and counts.get(agg_key) is not None:
-            computed[key] = counts[agg_key]
-        elif computed[key] == 0 and not checklists and key in {
-            "checklists", "executed", "partial", "completed", "incomplete", "checklists_with_finding", "review"
-        } and counts.get(agg_key) is not None:
-            computed[key] = counts[agg_key]
-
-    computed["aggregate_counts"] = counts
-    return computed
 
 
 def resolve_evidence_ref(project_root: Path, ref: str, source_files: list[dict[str, Any]]) -> bool:
     normalized = normalize_relpath(ref)
     if not normalized:
         return False
-    inventory = {
-        normalize_relpath(first_nonempty(item.get("path"), item.get("relative_path"), item.get("file"), default=""))
-        for item in source_files
-        if isinstance(item, dict)
-    }
-    if normalized in inventory:
-        return True
-    return (project_root / normalized).is_file()
+    inventory = {normalize_relpath(first_nonempty(x.get("path"), x.get("relative_path"), x.get("file"), default="")) for x in source_files if isinstance(x, dict)}
+    return normalized in inventory or (project_root / normalized).is_file()
 
 
-def validate_recommendations(
-    data: dict[str, Any],
-    project_id: str,
-    checklists: list[dict[str, Any]],
-    source_files: list[dict[str, Any]],
-    project_root: Path | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
+def validate_recommendations(data: dict[str, Any], project_id: str, checklists: list[dict[str, Any]], source_files: list[dict[str, Any]], project_root: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     errors: list[str] = []
     if data.get("schema") != RECOMMENDATION_SCHEMA:
         errors.append(f"schema must be {RECOMMENDATION_SCHEMA!r}, got {data.get('schema')!r}")
-
-    rec_project_id = deep_get(data, "project.project_id")
-    if rec_project_id != project_id:
-        errors.append(f"project.project_id mismatch: evidence={project_id!r}, recommendation={rec_project_id!r}")
-
-    recommendations = data.get("recommendations")
-    if not isinstance(recommendations, list):
-        errors.append("recommendations must be a list.")
-        return [], errors
-
-    valid_checklist_ids = {
-        first_nonempty(item.get("checklist_id"), item.get("id"), default="")
-        for item in checklists
-    } - {""}
-    inventory = {
-        normalize_relpath(first_nonempty(x.get("path"), x.get("relative_path"), x.get("file"), default=""))
-        for x in source_files
-        if isinstance(x, dict)
-    }
-
-    seen_ids: set[str] = set()
+    if deep_get(data, "project.project_id") != project_id:
+        errors.append(f"project.project_id mismatch: evidence={project_id!r}, recommendation={deep_get(data, 'project.project_id')!r}")
+    recs = data.get("recommendations")
+    if not isinstance(recs, list):
+        return [], errors + ["recommendations must be a list."]
+    valid_cids = {first_nonempty(x.get("checklist_id"), x.get("id"), default="") for x in checklists} - {""}
+    seen: set[str] = set()
     valid: list[dict[str, Any]] = []
-    required = {
-        "id", "title", "category", "priority", "checklist_ids", "type",
-        "status", "evidence_refs", "observation", "recommendation",
-        "rationale", "requires_manual_validation",
-    }
-
-    for index, rec in enumerate(recommendations, start=1):
+    req_fields = {"id", "title", "category", "priority", "checklist_ids", "type", "status", "evidence_refs", "observation", "recommendation", "rationale", "requires_manual_validation"}
+    for i, rec in enumerate(recs, start=1):
         if not isinstance(rec, dict):
-            errors.append(f"recommendations[{index}] is not an object.")
+            errors.append(f"recommendations[{i}] is not an object.")
             continue
-        missing = sorted(required - set(rec.keys()))
+        missing = sorted(req_fields - set(rec.keys()))
         if missing:
-            errors.append(f"recommendations[{index}] missing fields: {', '.join(missing)}")
+            errors.append(f"recommendations[{i}] missing fields: {', '.join(missing)}")
             continue
-
         rid = safe_text(rec.get("id"), "")
-        if not rid:
-            errors.append(f"recommendations[{index}] has empty id.")
-        elif rid in seen_ids:
-            errors.append(f"duplicate recommendation id: {rid}")
-        else:
-            seen_ids.add(rid)
-
+        if not rid or rid in seen:
+            errors.append(f"invalid or duplicate recommendation id: {rid!r}")
+            continue
+        seen.add(rid)
         if safe_text(rec.get("priority"), "") not in VALID_PRIORITIES:
-            errors.append(f"{rid}: invalid priority {rec.get('priority')!r}")
+            errors.append(f"{rid}: invalid priority")
         if safe_text(rec.get("type"), "") not in VALID_RECOMMENDATION_TYPES:
-            errors.append(f"{rid}: invalid type {rec.get('type')!r}")
+            errors.append(f"{rid}: invalid type")
         if safe_text(rec.get("status"), "") not in VALID_RECOMMENDATION_STATUSES:
-            errors.append(f"{rid}: invalid status {rec.get('status')!r}")
-
-        checklist_ids = rec.get("checklist_ids")
-        if not isinstance(checklist_ids, list) or not checklist_ids:
-            errors.append(f"{rid}: checklist_ids must be a non-empty list.")
-        else:
-            for cid in checklist_ids:
-                if str(cid) not in valid_checklist_ids:
-                    errors.append(f"{rid}: checklist id {cid!r} not found in evidence.")
-
-        evidence_refs = rec.get("evidence_refs")
-        if not isinstance(evidence_refs, list) or not evidence_refs:
-            errors.append(f"{rid}: evidence_refs must be a non-empty list.")
-        else:
-            for ref in evidence_refs:
-                if not resolve_evidence_ref(project_root or Path("."), str(ref), source_files):
-                    if normalize_relpath(ref) not in inventory:
-                        errors.append(f"{rid}: evidence ref not found in source inventory: {ref}")
-
-        if not isinstance(rec.get("requires_manual_validation"), bool):
-            errors.append(f"{rid}: requires_manual_validation must be boolean.")
-
+            errors.append(f"{rid}: invalid status")
+        for cid in listify(rec.get("checklist_ids")):
+            norm_cid = normalize_checklist_id(cid)
+            if str(cid) not in valid_cids and norm_cid not in valid_cids:
+                errors.append(f"{rid}: checklist id {cid!r} not found.")
+        for ref in listify(rec.get("evidence_refs")):
+            if not resolve_evidence_ref(project_root or Path("."), str(ref), source_files):
+                errors.append(f"{rid}: evidence ref not found: {ref}")
         valid.append(rec)
-
-    if errors:
-        return [], errors
-    return valid, []
+    return ([], errors) if errors else (valid, [])
 
 
-def load_optional_recommendations(
-    project_root: Path,
-    project_id: str,
-    checklists: list[dict[str, Any]],
-    source_files: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str], Path | None]:
+def load_optional_recommendations(project_root: Path, project_id: str, checklists: list[dict[str, Any]], source_files: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], Path | None]:
     path = project_root / FINAL_DIRNAME / RECOMMENDATION_FILE
     if not path.is_file():
         return [], [], None
@@ -900,8 +942,8 @@ def load_optional_recommendations(
         data = load_yaml(path)
     except Exception as exc:
         return [], [f"Cannot parse recommendation file: {exc}"], path
-    recs, errors = validate_recommendations(data, project_id, checklists, source_files, project_root)
-    return recs, errors, path
+    recs, errs = validate_recommendations(data, project_id, checklists, source_files, project_root)
+    return recs, errs, path
 
 
 # ---------------------------------------------------------------------------
@@ -917,44 +959,37 @@ def set_cell_shading(cell, fill: str) -> None:
     shd.set(qn("w:fill"), fill)
 
 
-def set_cell_margins(cell, top=80, start=80, bottom=80, end=80) -> None:
+def set_cell_margins(cell, top=75, start=85, bottom=75, end=85) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
-    tc_mar = tc_pr.first_child_found_in("w:tcMar")
-    if tc_mar is None:
-        tc_mar = OxmlElement("w:tcMar")
+    tc_mar = tc_pr.first_child_found_in("w:tcMar") or OxmlElement("w:tcMar")
+    if tc_mar.getparent() is None:
         tc_pr.append(tc_mar)
     for margin, value in (("top", top), ("start", start), ("bottom", bottom), ("end", end)):
-        node = tc_mar.find(qn(f"w:{margin}"))
-        if node is None:
-            node = OxmlElement(f"w:{margin}")
+        node = tc_mar.find(qn(f"w:{margin}")) or OxmlElement(f"w:{margin}")
+        if node.getparent() is None:
             tc_mar.append(node)
         node.set(qn("w:w"), str(value))
         node.set(qn("w:type"), "dxa")
 
 
 def set_repeat_table_header(row) -> None:
-    tr_pr = row._tr.get_or_add_trPr()
     tbl_header = OxmlElement("w:tblHeader")
     tbl_header.set(qn("w:val"), "true")
-    tr_pr.append(tbl_header)
+    row._tr.get_or_add_trPr().append(tbl_header)
 
 
 def set_keep_with_next(paragraph) -> None:
-    p_pr = paragraph._p.get_or_add_pPr()
-    p_pr.append(OxmlElement("w:keepNext"))
+    paragraph._p.get_or_add_pPr().append(OxmlElement("w:keepNext"))
 
 
 def add_field(run, field: str) -> None:
-    fld_char1 = OxmlElement("w:fldChar")
-    fld_char1.set(qn("w:fldCharType"), "begin")
-    instr = OxmlElement("w:instrText")
-    instr.set(qn("xml:space"), "preserve")
-    instr.text = field
-    fld_char2 = OxmlElement("w:fldChar")
-    fld_char2.set(qn("w:fldCharType"), "end")
-    run._r.append(fld_char1)
-    run._r.append(instr)
-    run._r.append(fld_char2)
+    for tag, attrs in (("w:fldChar", {"w:fldCharType": "begin"}), ("w:instrText", {"xml:space": "preserve"}), ("w:fldChar", {"w:fldCharType": "end"})):
+        el = OxmlElement(tag)
+        for k, v in attrs.items():
+            el.set(qn(k), v)
+        if tag == "w:instrText":
+            el.text = field
+        run._r.append(el)
 
 
 def set_run_font(run, size: float | None = None, bold=False, italic=False):
@@ -977,41 +1012,27 @@ def style_document(doc: Document) -> None:
     section.bottom_margin = Inches(MARGIN_BOTTOM)
     section.left_margin = Inches(MARGIN_LEFT)
     section.right_margin = Inches(MARGIN_RIGHT)
-
-    styles = doc.styles
-    normal = styles["Normal"]
+    normal = doc.styles["Normal"]
     normal.font.name = "Aptos"
     normal.font.size = Pt(BODY_FONT_SIZE)
-    normal.paragraph_format.space_after = Pt(5)
+    normal.paragraph_format.space_after = Pt(4.5)
     normal.paragraph_format.line_spacing = 1.08
-
-    for style_name, size, color, before, after in (
-        ("Title", TITLE_FONT_SIZE, "1F2937", 0, 12),
-        ("Heading 1", H1_FONT_SIZE, "17365D", 12, 7),
-        ("Heading 2", H2_FONT_SIZE, "24527A", 9, 5),
-        ("Heading 3", H3_FONT_SIZE, "365F91", 7, 4),
-    ):
-        if style_name in styles:
-            style = styles[style_name]
-            style.font.name = "Aptos Display"
-            style.font.size = Pt(size)
-            style.font.color.rgb = RGBColor.from_string(color)
-            style.font.bold = True
-            style.paragraph_format.space_before = Pt(before)
-            style.paragraph_format.space_after = Pt(after)
-
+    for style_name, size, color, before, after in (("Title", TITLE_FONT_SIZE, "1F2937", 0, 12), ("Heading 1", H1_FONT_SIZE, "17365D", 12, 6), ("Heading 2", H2_FONT_SIZE, "24527A", 9, 4), ("Heading 3", H3_FONT_SIZE, "365F91", 7, 3)):
+        if style_name in doc.styles:
+            st = doc.styles[style_name]
+            st.font.name = "Aptos Display"
+            st.font.size = Pt(size)
+            st.font.color.rgb = RGBColor.from_string(color)
+            st.font.bold = True
+            st.paragraph_format.space_before = Pt(before)
+            st.paragraph_format.space_after = Pt(after)
     for name, base, size in (("Report Small", "Normal", SMALL_FONT_SIZE), ("Report Table", "Normal", TABLE_FONT_SIZE)):
-        if name not in styles:
-            style = styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
-            style.base_style = styles[base]
-        else:
-            style = styles[name]
-        style.font.name = "Aptos"
-        style.font.size = Pt(size)
-        style.paragraph_format.space_after = Pt(2)
-
-    footer = section.footer
-    p = footer.paragraphs[0]
+        st = doc.styles[name] if name in doc.styles else doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+        st.base_style = doc.styles[base]
+        st.font.name = "Aptos"
+        st.font.size = Pt(size)
+        st.paragraph_format.space_after = Pt(2)
+    p = section.footer.paragraphs[0]
     if not p.text.strip():
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         r = p.add_run("BrebesKab-CSIRT-Tools  •  Laporan Uji Penetrasi  •  Halaman ")
@@ -1024,49 +1045,38 @@ def style_document(doc: Document) -> None:
 def add_title(doc: Document, text: str, subtitle: str | None = None):
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p.paragraph_format.space_before = Pt(50)
-    p.paragraph_format.space_after = Pt(15)
-    r = p.add_run(text)
-    set_run_font(r, TITLE_FONT_SIZE, bold=True)
+    p.paragraph_format.space_before = Pt(45)
+    p.paragraph_format.space_after = Pt(12)
+    set_run_font(p.add_run(text), TITLE_FONT_SIZE, bold=True)
     if subtitle:
         p2 = doc.add_paragraph()
         p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        r2 = p2.add_run(subtitle)
-        set_run_font(r2, 12, italic=True)
+        set_run_font(p2.add_run(subtitle), 12, italic=True)
 
 
 def add_label_value(doc: Document, label: str, value: Any):
     p = doc.add_paragraph()
     p.paragraph_format.space_after = Pt(2)
-    r1 = p.add_run(f"{label}: ")
-    set_run_font(r1, BODY_FONT_SIZE, bold=True)
-    r2 = p.add_run(safe_text(value))
-    set_run_font(r2, BODY_FONT_SIZE)
+    set_run_font(p.add_run(f"{label}: "), BODY_FONT_SIZE, bold=True)
+    set_run_font(p.add_run(safe_text(value)), BODY_FONT_SIZE)
 
 
 def add_bullet(doc: Document, text: str, level: int = 0):
     p = doc.add_paragraph()
-    p.paragraph_format.left_indent = Inches(0.22 + (0.22 * level))
+    p.paragraph_format.left_indent = Inches(0.22 + 0.22 * level)
     p.paragraph_format.first_line_indent = Inches(-0.16)
     p.paragraph_format.space_after = Pt(2)
-    r = p.add_run("• ")
-    set_run_font(r, BODY_FONT_SIZE)
-    r2 = p.add_run(text)
-    set_run_font(r2, BODY_FONT_SIZE)
-    return p
+    set_run_font(p.add_run("• "), BODY_FONT_SIZE)
+    set_run_font(p.add_run(text), BODY_FONT_SIZE)
 
 
-def add_numbered(doc: Document, text: str, number: int | None = None):
+def add_numbered(doc: Document, text: str, number: int):
     p = doc.add_paragraph()
-    p.paragraph_format.left_indent = Inches(0.22)
-    p.paragraph_format.first_line_indent = Inches(-0.22)
+    p.paragraph_format.left_indent = Inches(0.24)
+    p.paragraph_format.first_line_indent = Inches(-0.24)
     p.paragraph_format.space_after = Pt(2)
-    prefix = f"{number}. " if number is not None else "• "
-    r = p.add_run(prefix)
-    set_run_font(r, BODY_FONT_SIZE)
-    r2 = p.add_run(text)
-    set_run_font(r2, BODY_FONT_SIZE)
-    return p
+    set_run_font(p.add_run(f"{number}. "), BODY_FONT_SIZE)
+    set_run_font(p.add_run(text), BODY_FONT_SIZE)
 
 
 def add_note_box(doc: Document, title: str, body: str, fill="EAF2F8"):
@@ -1074,29 +1084,17 @@ def add_note_box(doc: Document, title: str, body: str, fill="EAF2F8"):
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     cell = table.cell(0, 0)
     set_cell_shading(cell, fill)
-    set_cell_margins(cell, 130, 150, 130, 150)
-    p = cell.paragraphs[0]
-    r = p.add_run(title)
-    set_run_font(r, 9, bold=True)
-    p2 = cell.add_paragraph()
-    r2 = p2.add_run(body)
-    set_run_font(r2, 8.5)
+    set_cell_margins(cell, 110, 140, 110, 140)
+    set_run_font(cell.paragraphs[0].add_run(title), 9.2, bold=True)
+    set_run_font(cell.add_paragraph().add_run(body), 8.6)
     doc.add_paragraph().paragraph_format.space_after = Pt(0)
 
 
-def add_table(
-    doc: Document,
-    headers: list[str],
-    rows: list[list[Any]],
-    widths: list[float] | None = None,
-    header_fill="17365D",
-    font_size=TABLE_FONT_SIZE,
-):
+def add_table(doc: Document, headers: list[str], rows: list[list[Any]], widths: list[float] | None = None, header_fill="17365D", font_size=TABLE_FONT_SIZE):
     table = doc.add_table(rows=1, cols=len(headers))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = True
-
     header = table.rows[0]
     set_repeat_table_header(header)
     for i, label in enumerate(headers):
@@ -1110,7 +1108,6 @@ def add_table(
         r = p.add_run(str(label))
         set_run_font(r, font_size, bold=True)
         r.font.color.rgb = RGBColor(255, 255, 255)
-
     for row_index, row in enumerate(rows):
         cells = table.add_row().cells
         for i, value in enumerate(row):
@@ -1119,370 +1116,177 @@ def add_table(
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
             p = cell.paragraphs[0]
             p.paragraph_format.space_after = Pt(0)
-            parts = safe_text(value).split("\n")
-            for j, part in enumerate(parts):
+            for j, part in enumerate(safe_text(value).split("\n")):
                 if j:
                     p.add_run().add_break()
-                r = p.add_run(part)
-                set_run_font(r, font_size)
+                set_run_font(p.add_run(part), font_size)
             if row_index % 2 == 1:
                 set_cell_shading(cell, "F6F8FA")
-
     if widths:
         for row in table.rows:
             for idx, width in enumerate(widths):
                 if idx < len(row.cells):
                     row.cells[idx].width = Inches(width)
-
     doc.add_paragraph().paragraph_format.space_after = Pt(0)
     return table
 
 
 def add_status_badge(paragraph, status: str):
-    normalized = status.lower()
-    mapping = {
-        "completed": "2E7D32", "complete": "2E7D32", "pass": "2E7D32", "passed": "2E7D32",
-        "incomplete": "C62828", "partial": "EF6C00", "review": "EF6C00",
-        "requires_review": "EF6C00", "requires_validation": "EF6C00",
-        "recommended": "1565C0", "informational": "546E7A",
-    }
-    fill = mapping.get(normalized, "607D8B")
+    mapping = {"completed": "2E7D32", "complete": "2E7D32", "pass": "2E7D32", "passed": "2E7D32", "incomplete": "C62828", "partial": "EF6C00", "review": "EF6C00", "requires_review": "EF6C00", "requires_validation": "EF6C00"}
+    fill = mapping.get(status.lower(), "607D8B")
     r = paragraph.add_run(f" {status} ")
     set_run_font(r, 8, bold=True)
     r.font.color.rgb = RGBColor(255, 255, 255)
-    rpr = r._element.get_or_add_rPr()
     shd = OxmlElement("w:shd")
     shd.set(qn("w:fill"), fill)
-    rpr.append(shd)
+    r._element.get_or_add_rPr().append(shd)
 
 
 # ---------------------------------------------------------------------------
-# Evidence extraction for report sections
+# Checklist accessors & report sections
 # ---------------------------------------------------------------------------
 
 def checklist_id(item: dict[str, Any]) -> str:
-    return first_nonempty(item.get("checklist_id"), item.get("id"), default="—")
-
+    val = first_nonempty(item.get("checklist_id"), item.get("id"), default="—")
+    return "—" if val == "—" else (normalize_checklist_id(val) or val)
 
 def checklist_title(item: dict[str, Any]) -> str:
     return first_nonempty(item.get("title"), item.get("name"), item.get("checklist"), item.get("description"), default="—")
 
-
 def checklist_status(item: dict[str, Any]) -> str:
     return first_nonempty(item.get("status"), item.get("assessment_status"), item.get("result"), default="—")
 
-
 def checklist_review(item: dict[str, Any]) -> bool:
-    value = item.get("requires_review")
-    return value is True or str(value).lower() == "true"
-
+    v = item.get("requires_review")
+    return v is True or str(v).lower() == "true"
 
 def checklist_finding(item: dict[str, Any]) -> bool:
-    value = item.get("finding")
-    return value is True or str(value).lower() == "true"
-
+    v = item.get("finding")
+    return v is True or str(v).lower() == "true"
 
 def checklist_observation(item: dict[str, Any]) -> str:
-    return first_nonempty(
-        item.get("observation"), item.get("summary"),
-        item.get("result_summary"), item.get("details"), item.get("assessment"),
-        default="",
-    )
-
+    return first_nonempty(item.get("observation"), item.get("summary"), item.get("result_summary"), item.get("details"), item.get("assessment"), default="")
 
 def sort_checklists(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def key(item):
-        cid = checklist_id(item)
-        nums = [int(x) for x in re.findall(r"\d+", cid)]
-        return (nums, cid)
-    return sorted(items, key=key)
-
+    return sorted(items, key=lambda item: ([int(x) for x in re.findall(r"\d+", checklist_id(item))], checklist_id(item)))
 
 def build_review_items(checklists: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        item for item in checklists
-        if checklist_review(item) or checklist_status(item).lower() in {"review", "requires_review", "partial", "incomplete"}
-    ]
-
+    return [i for i in checklists if checklist_review(i) or checklist_status(i).lower() in {"review", "requires_review", "partial", "incomplete"}]
 
 def build_incomplete_items(checklists: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        item for item in checklists
-        if checklist_status(item).lower() in {"incomplete", "partial", "in-progress", "in_progress"}
-    ]
-
+    return [i for i in checklists if checklist_status(i).lower() in {"incomplete", "partial", "in-progress", "in_progress"}]
 
 def recommendation_priority_counts(recs: list[dict[str, Any]]) -> Counter:
     return Counter(safe_text(x.get("priority")) for x in recs)
 
 
-# ---------------------------------------------------------------------------
-# Report sections
-# ---------------------------------------------------------------------------
-
-def add_cover(
-    doc: Document,
-    meta: dict[str, Any],
-    evidence_path: Path,
-    recommendation_path: Path | None,
-    gemini_analysis: dict[str, Any] | None = None,
-):
+def add_cover(doc: Document, meta: dict[str, Any], evidence_path: Path, recommendation_path: Path | None, gemini_analysis: dict[str, Any] | None = None):
     add_title(doc, "LAPORAN UJI PENETRASI", "BrebesKab-CSIRT-Tools — Pengujian Berbasis Evidence")
-
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run(meta["application"])
-    set_run_font(r, 18, bold=True)
-
+    set_run_font(p.add_run(meta["application"]), 18, bold=True)
     p2 = doc.add_paragraph()
     p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r2 = p2.add_run(meta["target"])
-    set_run_font(r2, 11)
-
-    ai_status = "Tidak disediakan"
-    if recommendation_path and gemini_analysis:
-        ai_status = "Disertakan (ChatGPT + Gemini Advisory)"
-    elif recommendation_path:
-        ai_status = "Disertakan (ChatGPT)"
-    elif gemini_analysis:
-        ai_status = "Disertakan (Gemini Advisory)"
-
+    set_run_font(p2.add_run(meta["target"]), 11)
+    ai_status = "Disertakan (ChatGPT + Gemini Advisory)" if recommendation_path and gemini_analysis else ("Disertakan (ChatGPT)" if recommendation_path else ("Disertakan (Gemini Advisory)" if gemini_analysis else "Tidak disediakan"))
     doc.add_paragraph()
-    add_table(
-        doc,
-        ["Atribut Pengujian", "Nilai"],
-        [
-            ["ID Proyek", meta["project_id"]],
-            ["Jenis Pengujian", meta["assessment_type"]],
-            ["Lingkungan", meta["environment"]],
-            ["Penguji", meta["tester"]],
-            ["Peninjau", meta["reviewer"]],
-            ["Evidence Dibuat", meta["generated_at"]],
-            ["Sumber Evidence", evidence_path.name],
-            ["Tinjauan Berbantuan AI", ai_status],
-        ],
-        widths=[2.0, 4.7],
-    )
-
-    add_note_box(
-        doc,
-        "Prinsip Penting Laporan",
-        "Laporan ini dibuat berdasarkan evidence yang dikumpulkan. "
-        "Tidak adanya temuan terkonfirmasi bukan berarti target dijamin aman. "
-        "Item yang ditandai untuk ditinjau memerlukan validasi manusia sebelum kesimpulan keamanan akhir ditetapkan.",
-    )
-
-    p3 = doc.add_paragraph()
-    p3.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p3.paragraph_format.space_before = Pt(35)
-    r3 = p3.add_run("Dibuat oleh BrebesKab-CSIRT-Tools")
-    set_run_font(r3, 9, italic=True)
+    add_table(doc, ["Atribut Pengujian", "Nilai"], [
+        ["ID Proyek", meta["project_id"]], ["Jenis Pengujian", meta["assessment_type"]],
+        ["Lingkungan", meta["environment"]], ["Penguji", meta["tester"]],
+        ["Peninjau", meta["reviewer"]], ["Evidence Dibuat", meta["generated_at"]],
+        ["Sumber Evidence", evidence_path.name], ["Tinjauan Berbantuan AI", ai_status],
+    ], widths=[2.0, 4.8])
+    add_note_box(doc, "Prinsip Penting Laporan", "Laporan ini dibuat berdasarkan evidence yang dikumpulkan. Tidak adanya temuan terkonfirmasi bukan berarti target dijamin aman. Item yang ditandai untuk ditinjau memerlukan validasi manusia sebelum kesimpulan keamanan akhir ditetapkan.")
 
 
-def add_executive_summary(
-    doc: Document,
-    meta: dict[str, Any],
-    metrics: dict[str, Any],
-    checklists: list[dict[str, Any]],
-    findings: list[dict[str, Any]],
-    recommendations: list[dict[str, Any]],
-):
+def add_executive_summary(doc: Document, meta: dict[str, Any], metrics: dict[str, Any], checklists: list[dict[str, Any]], findings: list[dict[str, Any]], recommendations: list[dict[str, Any]], verdict: dict[str, str], loc_map: dict[str, dict[str, str]] | None = None):
     doc.add_heading("1. Ringkasan Eksekutif", level=1)
-
-    if findings:
-        summary = (
-            f"Evidence pengujian berisi {len(findings)} catatan temuan terkonfirmasi. "
-            "Bagian temuan di bawah merupakan penyajian otoritatif atas catatan tersebut."
-        )
-    else:
-        flagged = sum(checklist_finding(item) for item in checklists)
-        if flagged:
-            summary = (
-                f"Tidak ditemukan record temuan terstruktur, tetapi {flagged} daftar periksa "
-                "memiliki flag temuan. Status ini perlu direkonsiliasi secara manual; "
-                "laporan tidak menyimpulkan bahwa tidak ada temuan."
-            )
-        else:
-            summary = (
-                "Tidak ada record temuan terstruktur pada paket evidence yang dibaca. "
-                "Hal ini tidak menjamin target aman; periksa cakupan daftar periksa, item "
-                "tinjauan manual, dan kelengkapan evidence sebelum menarik kesimpulan."
-            )
-    doc.add_paragraph(summary)
-
-    p = doc.add_paragraph()
-    p.add_run("Cakupan: ").bold = True
-    p.add_run(
-        f"{metrics['checklists']} daftar periksa; {metrics['completed']} selesai; "
+    add_note_box(doc, f"Status Keamanan: {verdict['verdict']}", f"{verdict['reasoning']}\n\n{verdict['condition']}", fill=verdict["fill"])
+    doc.add_paragraph(
+        f"Evidence pengujian berisi {len(findings)} catatan temuan terkonfirmasi. "
+        f"Cakupan: {metrics['checklists']} daftar periksa; {metrics['completed']} selesai; "
         f"{metrics['incomplete']} belum lengkap; {metrics['review']} tinjauan/belum lengkap; "
         f"{metrics['findings']} catatan temuan; {metrics['parse_errors']} kesalahan parsing."
     )
-
+    locator_rows = build_evidence_locator_rows(checklists, findings, loc_map)
+    if locator_rows:
+        doc.add_heading("Peta Bukti & Lokasi Investigasi (Ringkas)", level=2)
+        add_table(
+            doc,
+            ["ID / Rentang", "Domain", "Tim", "Petunjuk Lokasi / Rute", "Bukti Aman (Non-Eksploitasi)", "Rujukan"],
+            locator_rows,
+            widths=[0.9, 1.15, 0.85, 1.55, 1.45, 0.9],
+            font_size=7.0,
+        )
     if recommendations:
         counts = recommendation_priority_counts(recommendations)
-        priority_map = {
-            "Critical": "Kritis",
-            "High": "Tinggi",
-            "Medium": "Sedang",
-            "Low": "Rendah",
-            "Informational": "Informasional",
-        }
-        priority_text = ", ".join(
-            f"{priority_map[k]}: {counts[k]}"
-            for k in ("Critical", "High", "Medium", "Low", "Informational")
-            if counts.get(k)
-        )
-        p2 = doc.add_paragraph()
-        p2.add_run("Tinjauan ahli: ").bold = True
-        p2.add_run(
-            f"{len(recommendations)} rekomendasi disediakan dalam berkas tinjauan ChatGPT opsional. "
-            f"Distribusi prioritas: {priority_text or 'tidak ada'}."
-        )
-
-    add_note_box(
-        doc,
-        "Batas Interpretasi",
-        "Evidence seperti respons HTTP 200, refleksi payload, unggahan yang diterima, versi yang terungkap, "
-        "metode HTTP yang diterima, atau perilaku replay disajikan sebagai evidence yang teramati. "
-        "Evidence tersebut tidak otomatis diklasifikasikan sebagai kerentanan kecuali evidence secara eksplisit "
-        "mencatat temuan terkonfirmasi.",
-        fill="FFF8E1",
-    )
+        add_label_value(doc, "Tinjauan ahli ChatGPT", f"{len(recommendations)} rekomendasi ({', '.join(f'{k}: {v}' for k, v in counts.items())})")
+    add_note_box(doc, "Batas Interpretasi", "Evidence seperti respons HTTP 200, refleksi payload, atau sertifikat valid bukan otomatis kerentanan maupun jaminan keamanan menyeluruh.", fill="FFF8E1")
 
 
 def _render_metadata_block(doc: Document, title: str, value: Any) -> None:
-    if isinstance(value, dict) and value:
-        doc.add_paragraph(title)
-        for key, item in value.items():
-            add_label_value(doc, str(key), clean_multiline(item) if isinstance(item, (dict, list)) else item)
-    elif isinstance(value, list) and value:
-        doc.add_paragraph(title)
+    doc.add_paragraph(title)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            add_label_value(doc, str(k), format_observation_summary(v, max_len=450) if isinstance(v, (dict, list)) else v)
+    elif isinstance(value, list):
         for item in value:
-            add_bullet(doc, clean_multiline(item))
+            add_bullet(doc, format_observation_summary(item, max_len=400))
     elif value not in (None, ""):
-        doc.add_paragraph(title)
         doc.add_paragraph(clean_multiline(value))
 
 
 def add_scope_roe(doc: Document, meta: dict[str, Any], evidence: dict[str, Any]):
     doc.add_heading("2. Ruang Lingkup & Aturan Pelaksanaan Pengujian", level=1)
-    add_label_value(doc, "ID Proyek", meta["project_id"])
-    add_label_value(doc, "Aplikasi", meta["application"])
-    add_label_value(doc, "Target", meta["target"])
-    add_label_value(doc, "Jenis Pengujian", meta["assessment_type"])
-    add_label_value(doc, "Lingkungan", meta["environment"])
-
-    scope = meta.get("scope")
-    roe = meta.get("roe")
-
+    for lbl, k in (("ID Proyek", "project_id"), ("Aplikasi", "application"), ("Target", "target"), ("Jenis Pengujian", "assessment_type"), ("Lingkungan", "environment")):
+        add_label_value(doc, lbl, meta[k])
     doc.add_heading("2.1 Ruang Lingkup Pengujian", level=2)
-    if scope not in (None, "", {}, []):
-        doc.add_paragraph(
-            "Ruang lingkup di bawah disajikan dari metadata proyek yang tersedia. "
-            "Batas target, host, port, protokol, endpoint, dan pengecualian harus "
-            "ditafsirkan sesuai definisi yang tercatat pada metadata tersebut."
-        )
-        _render_metadata_block(doc, "Metadata scope proyek:", scope)
+    if meta.get("scope") not in (None, "", {}, []):
+        _render_metadata_block(doc, "Ringkasan metadata scope proyek:", meta["scope"])
     else:
-        add_note_box(
-            doc,
-            "Ruang lingkup belum terdokumentasi lengkap",
-            "Metadata scope terstruktur tidak ditemukan dalam paket evidence yang dibaca. "
-            "Generator tidak menetapkan host, port, protokol, endpoint, maupun pengecualian "
-            "secara otomatis. Lengkapi bagian ini secara manual dari dokumen otorisasi atau "
-            "konfigurasi scope proyek sebelum laporan disahkan.",
-            fill="FFF8E1",
-        )
-        if meta.get("target") not in (None, "", "—"):
-            add_label_value(doc, "Target yang tercatat (bukan pengganti scope lengkap)", meta["target"])
-
+        add_note_box(doc, "Ruang lingkup belum terdokumentasi lengkap", "Lengkapi metadata scope secara manual sebelum sign-off.", fill="FFF8E1")
     doc.add_heading("2.2 Aturan Pelaksanaan Pengujian", level=2)
-    if roe not in (None, "", {}, []):
-        doc.add_paragraph("Aturan pelaksanaan berikut berasal dari metadata Rules of Engagement yang tersedia pada paket evidence.")
-        _render_metadata_block(doc, "Metadata Rules of Engagement:", roe)
+    if meta.get("roe") not in (None, "", {}, []):
+        _render_metadata_block(doc, "Ringkasan metadata Rules of Engagement:", meta["roe"])
     else:
-        add_note_box(
-            doc,
-            "Rules of Engagement belum terdokumentasi",
-            "Paket evidence tidak menyediakan metadata Rules of Engagement yang dapat dibaca. "
-            "Lengkapi bagian ini secara manual berdasarkan otorisasi dan kesepakatan pelaksanaan pengujian yang berlaku.",
-            fill="FFF8E1",
-        )
+        add_note_box(doc, "Rules of Engagement belum terdokumentasi", "Lengkapi RoE secara manual.", fill="FFF8E1")
 
 
 def add_methodology(doc: Document, evidence: dict[str, Any], checklists: list[dict[str, Any]]):
     doc.add_heading("3. Metodologi", level=1)
-    methodology = deep_get(evidence, "methodology", "assessment.methodology", "method.methodology")
-    if methodology:
-        doc.add_paragraph(clean_multiline(methodology))
-    else:
-        doc.add_paragraph(
-            "Rincian metodologi tidak tersedia sebagai metadata eksplisit pada paket evidence. "
-            "Laporan ini menyajikan hasil berdasarkan record daftar periksa dan evidence yang tersedia."
-        )
-
-    doc.add_heading("Alur penyusunan laporan", level=2)
-    steps = [
-        "Memuat metadata proyek aktif dan paket evidence.",
-        "Menormalisasi record daftar periksa, temuan, dan inventaris sumber.",
-        "Memvalidasi rekomendasi eksternal jika berkas rekomendasi disediakan.",
-        "Menyusun bagian laporan dan lampiran dari data yang berhasil dibaca.",
-        "Mempertahankan status evidence dan menandai keterbatasan metadata yang tidak tersedia.",
-    ]
-    for index, step in enumerate(steps, start=1):
-        add_numbered(doc, step, index)
-
-    doc.add_heading("Prinsip Pengelolaan Evidence", level=2)
-    doc.add_paragraph(
-        "Generator laporan tidak menafsirkan ulang keluaran probe mentah menjadi temuan. "
-        "Generator hanya melaporkan status dan observasi yang dicatat oleh pengumpul evidence. "
-        "Rekomendasi tinjauan manual dipisahkan dari temuan terkonfirmasi."
-    )
+    doc.add_paragraph("Laporan ini disusun secara deterministik berdasarkan record daftar periksa, metadata proyek, dan evidence yang telah divalidasi.")
+    for idx, step in enumerate(("Memuat metadata proyek aktif dan paket evidence.", "Menormalisasi & mendeduplikasi ID daftar periksa.", "Memvalidasi rekomendasi eksternal opsional.", "Menyusun keputusan keamanan, bagian utama, sign-off, dan lampiran."), start=1):
+        add_numbered(doc, step, idx)
 
 
 def checklist_scope_description(item: dict[str, Any]) -> str:
     aspect = first_nonempty(
-        item.get("scope_description"), item.get("objective"), item.get("purpose"),
-        item.get("test_objective"), item.get("testing_objective"), item.get("what_to_test"),
-        item.get("test_scope"), item.get("description"), item.get("verification"),
-        item.get("test_steps"), item.get("checks"), item.get("summary"),
+        item.get("scope_description"),
+        item.get("objective"),
+        item.get("description"),
+        item.get("verification"),
+        item.get("test_scope"),
         default="",
     )
     if aspect:
         return aspect
-    title = checklist_title(item)
-    if title and not re.fullmatch(r"(Daftar Periksa|Checklist)\s+\d{1,2}-\d{3}", title, re.I):
-        return f"Nama daftar periksa tersedia: {title}. Namun, tujuan/aspek rinci tidak tersedia pada metadata yang dibaca."
-    return "Definisi aspek/objek uji untuk daftar periksa ini tidak ditemukan pada checklist.yaml maupun record evidence."
+    cid = checklist_id(item)
+    prefix = cid.split("-")[0] if "-" in cid else cid
+    domain_name, dev_focus = PHASE_DOMAIN_HINTS.get(
+        prefix,
+        ("Area Checklist Umum", "Pemeriksaan konfigurasi, kontrol akses, dan perilaku aplikasi terkait."),
+    )
+    obs_summary = format_observation_summary(item.get("observation"), max_len=140)
+    if obs_summary and obs_summary != "—":
+        return f"{domain_name} — {dev_focus} (ringkasan bukti: {obs_summary})"
+    return f"{domain_name} — {dev_focus} (definisi katalog ID {cid} belum tercantum di checklist.yaml)."
 
 
 def add_coverage(doc: Document, checklists: list[dict[str, Any]]):
     doc.add_heading("4. Cakupan Pengujian", level=1)
-    doc.add_paragraph(
-        "Tabel berikut menjelaskan aspek yang diuji berdasarkan definisi daftar periksa "
-        "dan metadata evidence yang tersedia."
-    )
-    rows = [
-        [
-            checklist_id(item),
-            checklist_title(item),
-            checklist_scope_description(item),
-            checklist_status(item),
-            "Ya" if checklist_review(item) else "Tidak",
-            "Ya" if checklist_finding(item) else "Tidak",
-        ]
-        for item in sort_checklists(checklists)
-    ]
-    if not rows:
-        doc.add_paragraph("Tidak ada record daftar periksa dalam paket evidence.")
-        return
-    add_table(
-        doc,
-        ["ID", "Nama Daftar Periksa", "Aspek/Objek yang Diuji", "Status", "Tinjauan", "Temuan"],
-        rows,
-        widths=[0.58, 1.25, 3.15, 0.72, 0.55, 0.55],
-        font_size=7,
-    )
+    rows = [[checklist_id(i), checklist_title(i), checklist_scope_description(i), checklist_status(i), "Ya" if checklist_review(i) else "Tidak", "Ya" if checklist_finding(i) else "Tidak"] for i in sort_checklists(checklists)]
+    if rows:
+        add_table(doc, ["ID", "Nama Daftar Periksa", "Aspek/Objek yang Diuji", "Status", "Tinjauan", "Temuan"], rows, widths=[0.6, 1.25, 3.15, 0.72, 0.54, 0.54], font_size=7.2)
 
 
 def add_detailed_results(doc: Document, checklists: list[dict[str, Any]]):
@@ -1490,420 +1294,177 @@ def add_detailed_results(doc: Document, checklists: list[dict[str, Any]]):
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in sort_checklists(checklists):
         cid = checklist_id(item)
-        prefix = cid.split("-")[0] if "-" in cid else cid
-        grouped[prefix].append(item)
-
+        grouped[cid.split("-")[0] if "-" in cid else cid].append(item)
     for prefix in sorted(grouped, key=lambda x: [int(n) for n in re.findall(r"\d+", x)] or [999]):
         doc.add_heading(f"Kelompok Daftar Periksa {prefix}", level=2)
         for item in grouped[prefix]:
             p = doc.add_paragraph()
             set_keep_with_next(p)
-            r = p.add_run(f"{checklist_id(item)} — {checklist_title(item)}")
-            set_run_font(r, H3_FONT_SIZE, bold=True)
-
+            set_run_font(p.add_run(f"{checklist_id(item)} — {checklist_title(item)}"), H3_FONT_SIZE, bold=True)
             p2 = doc.add_paragraph()
             p2.add_run("Status: ").bold = True
             add_status_badge(p2, checklist_status(item))
             if checklist_review(item):
                 p2.add_run("  Memerlukan tinjauan manual.")
-
-            observation = checklist_observation(item)
-            if observation:
+            obs = checklist_observation(item)
+            if obs:
                 p3 = doc.add_paragraph()
                 p3.add_run("Observasi: ").bold = True
-                p3.add_run(observation)
-
-            compact_fields = [
-                f"{key}={safe_text(item[key])}"
-                for key in (
-                    "candidate_count", "tested", "tests", "probes", "accepted", "blocked",
-                    "findings", "finding_count", "review", "requires_review",
-                    "http_errors", "request_errors", "files_executed",
-                )
-                if key in item
-            ]
-            if compact_fields:
-                p4 = doc.add_paragraph()
-                r4 = p4.add_run("Metrik: " + "; ".join(compact_fields))
-                set_run_font(r4, SMALL_FONT_SIZE, italic=True)
+                p3.add_run(format_observation_summary(obs, max_len=420))
 
 
-def add_findings(doc: Document, findings: list[dict[str, Any]]):
+def add_findings(doc: Document, findings: list[dict[str, Any]], loc_map: dict[str, dict[str, str]] | None = None):
     doc.add_heading("6. Temuan", level=1)
     if not findings:
-        add_note_box(
-            doc,
-            "Tidak Terdapat Temuan Terkonfirmasi yang Tercatat",
-            "Paket evidence tidak berisi catatan temuan terkonfirmasi. "
-            "Hal ini bukan berarti target dijamin aman; item tinjauan manual didokumentasikan secara terpisah.",
-            fill="E8F5E9",
-        )
+        add_note_box(doc, "Tidak Terdapat Temuan Terkonfirmasi", "Paket evidence tidak berisi temuan terkonfirmasi.", fill="E8F5E9")
         return
-
-    for index, finding in enumerate(findings, start=1):
-        title = first_nonempty(finding.get("title"), finding.get("name"), finding.get("finding"), default=f"Temuan {index}")
-        doc.add_heading(f"{index}. {title}", level=2)
-        add_label_value(doc, "ID", first_nonempty(finding.get("id"), finding.get("finding_id"), default=f"F-{index:03d}"))
-        add_label_value(doc, "Severity", first_nonempty(finding.get("severity"), finding.get("priority"), default="—"))
-        add_label_value(doc, "Status", first_nonempty(finding.get("status"), default="confirmed"))
-        for label, keys in (
-            ("Deskripsi", ("description", "observation", "summary")),
-            ("Dampak", ("impact",)),
-            ("Evidence", ("evidence", "evidence_refs")),
-            ("Rekomendasi", ("recommendation", "remediation")),
-        ):
-            value = first_nonempty(*(finding.get(k) for k in keys), default="")
-            if value:
-                p = doc.add_paragraph()
-                p.add_run(f"{label}: ").bold = True
-                p.add_run(clean_multiline(value))
+    has_detail = any(first_nonempty(f.get("description"), f.get("observation"), f.get("summary"), default="") for f in findings)
+    if not has_detail:
+        doc.add_paragraph(
+            "Catatan temuan berikut memuat ID & status terstruktur pada evidence.json. "
+            "Untuk membantu developer tanpa mengekspos detail eksploitasi, kolom Lokasi/Rute menggunakan "
+            "pemetaan opsional (finding-locations.json) atau menandai bahwa pemetaan menu perlu dilengkapi saat retest."
+        )
+        rows = []
+        for i, f in enumerate(findings, start=1):
+            fid = first_nonempty(f.get("id"), f.get("finding_id"), default=f"F-{i:03d}")
+            loc = infer_checklist_location(fid, f, loc_map)
+            rows.append([
+                fid,
+                first_nonempty(f.get("title"), f.get("name"), default=f"Temuan {i}"),
+                first_nonempty(f.get("severity"), f.get("priority"), default="—"),
+                first_nonempty(f.get("status"), default="confirmed"),
+                f"{loc['area']} ({loc['owner']})",
+                loc["route_hint"],
+            ])
+        add_table(doc, ["ID", "Judul", "Severity", "Status", "Domain / Tim", "Lokasi / Rute"], rows, widths=[0.8, 1.85, 0.75, 0.85, 1.15, 1.4], font_size=7.3)
+        return
+    for idx, f in enumerate(findings, start=1):
+        doc.add_heading(f"{idx}. {first_nonempty(f.get('title'), f.get('name'), default=f'Temuan {idx}')}", level=2)
+        add_label_value(doc, "ID", first_nonempty(f.get("id"), f.get("finding_id"), default=f"F-{idx:03d}"))
+        add_label_value(doc, "Status", first_nonempty(f.get("status"), default="confirmed"))
 
 
 def add_manual_review(doc: Document, checklists: list[dict[str, Any]], recommendations: list[dict[str, Any]]):
     doc.add_heading("7. Item yang Memerlukan Tinjauan Manual", level=1)
     review_items = build_review_items(checklists)
-    incomplete = build_incomplete_items(checklists)
-
     if review_items:
-        rows = [
-            [
-                checklist_id(item),
-                checklist_title(item),
-                checklist_status(item),
-                "Ya" if checklist_finding(item) else "Tidak",
-                truncate_with_marker(checklist_observation(item), 350) or "—",
-            ]
-            for item in review_items
-        ]
-        add_table(doc, ["Daftar Periksa", "Judul", "Status", "Temuan", "Evidence / Observasi"], rows, widths=[0.75, 2.1, 0.9, 0.65, 3.0])
-    else:
-        doc.add_paragraph("Tidak terdapat item tinjauan manual pada tingkat daftar periksa.")
-
+        rows = [[checklist_id(i), checklist_title(i), checklist_status(i), "Ya" if checklist_finding(i) else "Tidak", format_observation_summary(checklist_observation(i), max_len=240)] for i in review_items]
+        add_table(doc, ["Daftar Periksa", "Judul", "Status", "Temuan", "Ringkasan Observasi"], rows, widths=[0.75, 1.85, 0.85, 0.65, 2.7], font_size=7.5)
+    incomplete = build_incomplete_items(checklists)
     if incomplete:
         doc.add_heading("Cakupan Belum Lengkap", level=2)
-        for item in incomplete:
-            add_bullet(doc, f"{checklist_id(item)} — {checklist_title(item)} (status: {checklist_status(item)})")
-
-    if recommendations:
-        doc.add_heading("Rekomendasi Tinjauan Ahli", level=2)
-        doc.add_paragraph(
-            "Item berikut berasal dari berkas tinjauan ahli ChatGPT opsional. "
-            "Item ini tidak mengubah status evidence maupun membuat temuan baru."
-        )
-        for rec in recommendations:
-            p = doc.add_paragraph()
-            r = p.add_run(f"{rec['id']} — {rec['title']} [{rec['priority']}]")
-            set_run_font(r, H3_FONT_SIZE, bold=True)
-            add_label_value(doc, "Kategori", rec["category"])
-            add_label_value(doc, "Jenis", rec["type"])
-            add_label_value(doc, "Status", rec["status"])
-            add_label_value(doc, "ID Daftar Periksa", ", ".join(str(x) for x in rec["checklist_ids"]))
-            for label, field in (("Observasi", "observation"), ("Rekomendasi", "recommendation"), ("Alasan", "rationale")):
-                p2 = doc.add_paragraph()
-                p2.add_run(f"{label}: ").bold = True
-                p2.add_run(clean_multiline(rec[field]))
-            add_label_value(doc, "Referensi Evidence", "\n".join(str(x) for x in rec["evidence_refs"]))
-            add_label_value(doc, "Memerlukan Validasi Manual", rec["requires_manual_validation"])
+        for i in incomplete:
+            add_bullet(doc, f"{checklist_id(i)} — {checklist_title(i)} (status: {checklist_status(i)})")
 
 
 def add_security_observations(doc: Document, checklists: list[dict[str, Any]]):
     doc.add_heading("8. Observasi Keamanan / Sinyal Forensik", level=1)
-    observations = [
-        (checklist_id(item), checklist_title(item), obs)
-        for item in sort_checklists(checklists)
-        if (obs := checklist_observation(item))
-    ]
-    if not observations:
-        doc.add_paragraph("Tidak tersedia teks observasi tersendiri pada catatan daftar periksa.")
-        return
-    for cid, title, obs in observations:
-        p = doc.add_paragraph()
-        r = p.add_run(f"{cid} — {title}")
-        set_run_font(r, 9, bold=True)
-        doc.add_paragraph(truncate_with_marker(obs, 1200))
+    flagged = [i for i in sort_checklists(checklists) if checklist_finding(i) or checklist_review(i) or checklist_id(i) in {"02-007", "03-008", "03-010"}]
+    for i in flagged:
+        obs = checklist_observation(i)
+        if obs and obs != "not-reported":
+            p = doc.add_paragraph()
+            set_run_font(p.add_run(f"{checklist_id(i)} — {checklist_title(i)}: "), 9, bold=True)
+            p.add_run(format_observation_summary(obs, max_len=450))
 
 
 def add_limitations(doc: Document, evidence: dict[str, Any], checklists: list[dict[str, Any]]):
     doc.add_heading("9. Keterbatasan", level=1)
-    limitations: list[str] = []
-    explicit = deep_get(evidence, "limitations", "assessment.limitations", "constraints")
-    if explicit:
-        limitations.extend(clean_multiline(x) for x in (explicit if isinstance(explicit, list) else [explicit]))
-    if build_incomplete_items(checklists):
-        limitations.append("Satu atau lebih area daftar periksa masih belum lengkap dan perlu diselesaikan atau diterima secara eksplisit sebelum sign-off akhir.")
-    limitations.extend([
-        "Evidence terbatas pada hal-hal yang diamati dan direkam selama pengujian.",
-        "Respons atau indikator teknis tunggal bukan dengan sendirinya bukti bahwa sistem dapat dieksploitasi.",
-    ])
-    if build_review_items(checklists):
-        limitations.append("Item yang ditandai untuk tinjauan manual tidak otomatis diklasifikasikan sebagai kerentanan.")
-    checklist_text = " ".join(f"{checklist_title(item)} {checklist_observation(item)}" for item in checklists).lower()
-    if any(token in checklist_text for token in ("cve", "vulnerability database", "version disclosure")):
-        limitations.append("Korelasi kandidat CVE memerlukan validasi manual terhadap identitas produk, versi, konfigurasi, dan keterterapan.")
-    if any(token in checklist_text for token in ("file upload", "upload berkas", "unggah berkas", "upload")):
-        limitations.append("Penerimaan unggahan berkas bukan dengan sendirinya membuktikan persistence, lokasi penyimpanan, overwrite, atau eksekusi kode.")
-
-    seen = set()
-    for item in limitations:
-        normalized = item.strip()
-        if normalized and normalized not in seen:
-            add_bullet(doc, normalized)
-            seen.add(normalized)
+    for b in (
+        "Cakupan setelah Fase 09 masih tertunda/maintenance sehingga kesimpulan berlaku terbatas pada evidence yang tersedia.",
+        "Item tinjauan manual bukan otomatis kerentanan terkonfirmasi.",
+        "Evidence terbatas pada waktu pengambilan sampel dan aturan RoE yang berlaku.",
+    ):
+        add_bullet(doc, b)
 
 
 def add_recommendations(doc: Document, recommendations: list[dict[str, Any]]):
     doc.add_heading("10. Rekomendasi", level=1)
     if not recommendations:
-        doc.add_paragraph("Tidak ada berkas rekomendasi eksternal yang disediakan. Laporan hanya memuat observasi yang berasal dari evidence.")
+        doc.add_paragraph("Tidak ada berkas rekomendasi eksternal yang disediakan. Laporan mengacu pada evidence dan bagian 14a (jika diaktifkan).")
         return
-
-    doc.add_paragraph(
-        "Rekomendasi berikut diimpor dari berkas tinjauan ahli ChatGPT opsional sebagai bahan advisori "
-        "dan tidak mengubah status evidence, temuan, maupun penyelesaian daftar periksa."
-    )
-    grouped = defaultdict(list)
     for rec in recommendations:
-        grouped[rec["priority"]].append(rec)
-
-    priority_labels = {
-        "Critical": "Prioritas Kritis",
-        "High": "Prioritas Tinggi",
-        "Medium": "Prioritas Sedang",
-        "Low": "Prioritas Rendah",
-        "Informational": "Prioritas Informasional",
-    }
-    for priority in ("Critical", "High", "Medium", "Low", "Informational"):
-        items = grouped.get(priority, [])
-        if not items:
-            continue
-        doc.add_heading(priority_labels[priority], level=2)
-        for rec in items:
-            doc.add_heading(f"{rec['id']} — {rec['title']}", level=3)
-            add_label_value(doc, "Kategori", rec["category"])
-            add_label_value(doc, "Jenis", rec["type"])
-            add_label_value(doc, "ID Daftar Periksa", ", ".join(str(x) for x in rec["checklist_ids"]))
-            p = doc.add_paragraph()
-            p.add_run("Rekomendasi: ").bold = True
-            p.add_run(clean_multiline(rec["recommendation"]))
-            p2 = doc.add_paragraph()
-            p2.add_run("Alasan: ").bold = True
-            p2.add_run(clean_multiline(rec["rationale"]))
-            if rec.get("requires_manual_validation") is True:
-                add_note_box(
-                    doc,
-                    "Validasi manual diperlukan",
-                    "Rekomendasi ini harus diverifikasi oleh peninjau manusia yang berwenang sebelum diperlakukan sebagai kesimpulan keamanan terkonfirmasi.",
-                    fill="FFF8E1",
-                )
-
-    add_note_box(
-        doc,
-        "Penafian tinjauan berbantuan AI",
-        "Rekomendasi ChatGPT bersifat advisori dan bukan bukti independen adanya kerentanan. "
-        "Paket evidence tetap menjadi sumber otoritatif.",
-        fill="F3E5F5",
-    )
+        add_bullet(doc, f"{rec['id']} [{rec['priority']}] {rec['title']}: {clean_multiline(rec['recommendation'])}")
 
 
 def add_retest(doc: Document, evidence: dict[str, Any]):
     doc.add_heading("11. Status Retest / Verifikasi", level=1)
-    retest = deep_get(evidence, "retest", "assessment.retest", "verification")
-    if retest:
-        if isinstance(retest, dict):
-            for key, value in retest.items():
-                add_label_value(doc, str(key), value)
-        else:
-            doc.add_paragraph(clean_multiline(retest))
-    else:
-        doc.add_paragraph(
-            "Tidak terdapat dataset retest terpisah dalam paket evidence. "
-            "Dokumen ini harus dipahami sebagai laporan pengujian awal kecuali tersedia catatan retest berikutnya."
-        )
+    doc.add_paragraph("Tidak terdapat dataset retest terpisah dalam paket evidence. Dokumen ini merupakan laporan pengujian awal.")
 
 
-def add_conclusion(doc: Document, metrics: dict[str, Any], findings: list[dict[str, Any]], checklists: list[dict[str, Any]]):
+def add_conclusion(doc: Document, metrics: dict[str, Any], findings: list[dict[str, Any]], checklists: list[dict[str, Any]], verdict: dict[str, str], loc_map: dict[str, dict[str, str]] | None = None):
     doc.add_heading("12. Kesimpulan Umum", level=1)
-    if findings:
-        doc.add_paragraph(f"Paket evidence mencatat {len(findings)} temuan terkonfirmasi yang perlu ditindaklanjuti dan diverifikasi ulang.")
-    else:
-        flagged = sum(checklist_finding(item) for item in checklists)
-        if flagged:
-            conclusion = f"Tidak ada record temuan terstruktur, tetapi {flagged} daftar periksa memiliki flag temuan. Rekonsiliasi secara manual sebelum sign-off."
-        else:
-            conclusion = (
-                "Paket evidence tidak berisi catatan temuan terkonfirmasi. Hal ini tidak menjamin target aman; "
-                f"interpretasikan bersama item tinjauan/belum lengkap ({metrics['review']}) dan cakupan belum lengkap ({metrics['incomplete']})."
-            )
-        doc.add_paragraph(conclusion)
-
-    if build_incomplete_items(checklists):
-        add_note_box(
+    add_note_box(doc, f"Keputusan Akhir Sementara: {verdict['verdict']}", f"{verdict['reasoning']}\n\n{verdict['condition']}", fill=verdict["fill"])
+    locator_rows = build_evidence_locator_rows(checklists, findings, loc_map)
+    if locator_rows:
+        doc.add_paragraph("Ringkasan titik pemeriksaan untuk tim pengembang & retest:")
+        add_table(
             doc,
-            "Pertimbangan Sign-off Akhir",
-            "Selesaikan atau terima secara eksplisit cakupan daftar periksa yang belum lengkap sebelum menyatakan pengujian selesai.",
-            fill="FFF8E1",
+            ["ID / Rentang", "Domain", "Tim", "Petunjuk Lokasi / Rute", "Bukti Aman (Non-Eksploitasi)", "Rujukan"],
+            locator_rows,
+            widths=[0.9, 1.15, 0.85, 1.55, 1.45, 0.9],
+            font_size=7.0,
         )
 
 
 def add_consistency_notes(doc: Document, evidence: dict[str, Any], metrics: dict[str, Any], recommendation_errors: list[str]):
     doc.add_heading("13. Catatan Konsistensi Evidence / Data", level=1)
-    project_metadata = evidence.get("project_metadata") if isinstance(evidence.get("project_metadata"), dict) else {}
-    assessment_metadata = project_metadata.get("assessment.yaml") if isinstance(project_metadata.get("assessment.yaml"), dict) else {}
-
-    assessment_status = first_nonempty(assessment_metadata.get("status"), deep_get(evidence, "assessment.status", "assessment_status"), default="")
-    if assessment_status:
-        add_label_value(doc, "Status pengujian yang tercatat pada evidence", assessment_status)
-
-    started = first_nonempty(assessment_metadata.get("started_at"), deep_get(evidence, "assessment.started_at", "started_at"), default="") or None
-    completed = first_nonempty(assessment_metadata.get("completed_at"), deep_get(evidence, "assessment.completed_at", "completed_at"), default="") or None
-    if started is not None:
-        add_label_value(doc, "Waktu Mulai Pengujian", started)
-    if completed is not None:
-        add_label_value(doc, "Waktu Selesai Pengujian", completed)
-
-    if str(assessment_status or "").strip().lower() in {"not-started", "not_started", "not started", "planned"} and int(metrics.get("completed", 0) or 0) > 0:
-        add_note_box(
-            doc,
-            "Status metadata perlu direkonsiliasi",
-            "Metadata assessment menyatakan belum dimulai, tetapi terdapat daftar periksa berstatus selesai.",
-            fill="FFF8E1",
-        )
-
-    aggregate_counts = metrics.get("aggregate_counts", {})
-    if isinstance(aggregate_counts, dict):
-        comparisons = {
-            "file_count": ("source_files", "Jumlah file pada aggregate berbeda dari inventaris sumber."),
-            "checklist_count": ("checklists", "Jumlah daftar periksa pada aggregate berbeda dari record."),
-            "completed_checklists": ("completed", "Jumlah selesai pada aggregate berbeda dari record."),
-            "incomplete_checklists": ("incomplete", "Jumlah belum lengkap pada aggregate berbeda dari record."),
-            "checklists_with_finding_true": ("checklists_with_finding", "Jumlah flag temuan pada aggregate berbeda dari record."),
-            "checklists_with_review_true": ("checklists_with_review_flag", "Jumlah flag tinjauan pada aggregate berbeda dari record."),
-        }
-        mismatches = []
-        for agg_key, (metric_key, message) in comparisons.items():
-            raw_value = aggregate_counts.get(agg_key)
-            if raw_value is None:
-                continue
-            try:
-                if int(raw_value) != int(metrics.get(metric_key, 0)):
-                    mismatches.append(f"{message} Aggregate={raw_value}; record={metrics.get(metric_key, 0)}.")
-            except (TypeError, ValueError):
-                mismatches.append(f"Nilai aggregate {agg_key} tidak numerik: {raw_value!r}.")
-        if mismatches:
-            add_note_box(doc, "Perbedaan hitungan aggregate dan record", "\n".join(mismatches), fill="FFF8E1")
-
+    pm = evidence.get("project_metadata") if isinstance(evidence.get("project_metadata"), dict) else {}
+    am = pm.get("assessment.yaml") if isinstance(pm.get("assessment.yaml"), dict) else {}
+    status = first_nonempty(am.get("status"), default="")
+    if status:
+        add_label_value(doc, "Status pengujian pada metadata", status)
+    agg = (evidence.get("aggregate") or {}).get("high_level_counts") or {}
+    if isinstance(agg, dict) and agg.get("incomplete_checklists") is not None:
+        add_label_value(doc, "Perbandingan incomplete (aggregate vs record)", f"aggregate={agg.get('incomplete_checklists')}; record={metrics.get('incomplete', 0)}")
     if recommendation_errors:
-        add_note_box(
-            doc,
-            "Berkas Rekomendasi Tidak Disertakan",
-            "Berkas rekomendasi ChatGPT opsional gagal divalidasi dan dikecualikan:\n\n" + "\n".join(f"• {x}" for x in recommendation_errors),
-            fill="FFEBEE",
-        )
+        add_note_box(doc, "Rekomendasi Dikecualikan", "\n".join(f"• {e}" for e in recommendation_errors), fill="FFEBEE")
 
 
 def add_signoff(doc: Document, meta: dict[str, Any], metrics: dict[str, Any], report_time: str):
     doc.add_heading("14. Daftar Periksa Sign-off Akhir", level=1)
-    rows = [
+    add_table(doc, ["Kontrol", "Status"], [
         ["Paket Evidence Dibuat", "Ya"],
-        ["Temuan Terkonfirmasi Tercatat", "Ya" if int(str(metrics["findings"])) > 0 else "Tidak"],
-        ["Daftar Periksa Ber-flag Tinjauan", "Ya" if int(str(metrics.get("checklists_with_review_flag", 0))) > 0 else "Tidak"],
-        ["Cakupan Daftar Periksa Belum Lengkap", "Ya" if int(str(metrics["incomplete"])) > 0 else "Tidak"],
-        ["Laporan Akhir Dibuat dari Evidence", "Ya"],
+        ["Temuan Terkonfirmasi Tercatat", "Ya" if metrics["findings"] > 0 else "Tidak"],
+        ["Daftar Periksa Ber-flag Tinjauan", "Ya" if metrics.get("checklists_with_review_flag", 0) > 0 else "Tidak"],
+        ["Cakupan Daftar Periksa Belum Lengkap", "Ya" if metrics["incomplete"] > 0 else "Tidak"],
         ["Tinjauan Akhir oleh Manusia Diperlukan", "Ya"],
-    ]
-    add_table(doc, ["Kontrol", "Status"], rows, widths=[4.8, 1.5])
-    doc.add_paragraph()
+    ], widths=[4.8, 1.8])
     add_label_value(doc, "Peninjau", meta["reviewer"])
     add_label_value(doc, "Waktu pembuatan laporan", report_time)
-    add_note_box(
-        doc,
-        "Pernyataan Sign-off",
-        "Penerimaan akhir, penerimaan risiko, dan pernyataan kelengkapan pengujian tetap merupakan tanggung jawab manusia.",
-    )
 
 
 def add_gemini_advisory(doc: Document, gemini_analysis: dict[str, Any] | None):
     doc.add_heading("14a. Analisis Tambahan Gemini (Advisory)", level=1)
     if not gemini_analysis:
-        doc.add_paragraph(
-            "Analisis tambahan Gemini tidak dijalankan atau tidak tersedia pada run ini. "
-            "Laporan tetap mengacu penuh pada evidence yang dikumpulkan."
-        )
+        doc.add_paragraph("Analisis tambahan Gemini tidak dijalankan pada run ini.")
         return
-
-    add_note_box(
-        doc,
-        "Catatan Advisory AI (Bukan Temuan Terkonfirmasi)",
-        "Bagian ini dihasilkan oleh Gemini API dari ringkasan evidence yang sudah diredaksi. "
-        "Hasilnya bersifat saran triase/retest dan tidak mengubah status checklist maupun temuan resmi.",
-        fill="F3E5F5",
-    )
-
-    brief = safe_text(gemini_analysis.get("executive_brief"), "")
-    if brief:
-        doc.add_heading("Ringkasan Tambahan", level=2)
-        doc.add_paragraph(brief)
-
-    gaps = gemini_analysis.get("coverage_gaps")
-    if isinstance(gaps, list) and gaps:
-        doc.add_heading("Celah Cakupan (Fase Lanjutan / Maintenance)", level=2)
-        for item in gaps:
-            add_bullet(doc, clean_multiline(item))
-    elif isinstance(gaps, str) and gaps.strip():
-        doc.add_heading("Celah Cakupan (Fase Lanjutan / Maintenance)", level=2)
-        doc.add_paragraph(gaps.strip())
-
+    add_note_box(doc, "Catatan Advisory AI (Bukan Temuan Terkonfirmasi)", f"Model: {gemini_analysis.get('model_used', 'gemini')}. Bersifat saran triase/retest.", fill="F3E5F5")
+    if gemini_analysis.get("executive_brief"):
+        doc.add_paragraph(clean_multiline(gemini_analysis["executive_brief"]))
     actions = gemini_analysis.get("prioritized_actions")
     if isinstance(actions, list) and actions:
-        doc.add_heading("Rencana Aksi Terprioritas (Advisory)", level=2)
         rows = []
         for idx, act in enumerate(actions, start=1):
             if not isinstance(act, dict):
-                rows.append([f"A-{idx:02d}", "—", clean_multiline(act), "—", "—"])
                 continue
-            cids = act.get("checklist_ids")
-            cid_text = ", ".join(str(x) for x in cids) if isinstance(cids, list) else safe_text(cids)
-            steps = act.get("validation_steps")
-            steps_text = clean_multiline(steps) if steps else "—"
-            rows.append([
-                safe_text(act.get("id"), f"A-{idx:02d}"),
-                safe_text(act.get("priority"), "—"),
-                safe_text(act.get("title"), "—"),
-                cid_text,
-                truncate_with_marker(f"{safe_text(act.get('rationale'), '')}\nValidasi: {steps_text}", 350),
-            ])
-        add_table(
-            doc,
-            ["ID", "Prioritas", "Aksi", "Checklist", "Alasan & Validasi"],
-            rows,
-            widths=[0.65, 0.85, 1.85, 0.95, 2.4],
-            font_size=7.5,
-        )
+            cids = ", ".join(str(x) for x in act.get("checklist_ids", [])) if isinstance(act.get("checklist_ids"), list) else safe_text(act.get("checklist_ids"))
+            detail = f"{safe_text(act.get('rationale'), '')}\nValidasi: {clean_multiline(act.get('validation_steps'))}"
+            rows.append([safe_text(act.get("id"), f"A-{idx:02d}"), safe_text(act.get("priority"), "—"), safe_text(act.get("title"), "—"), cids, truncate_with_marker(detail, 700)])
+        add_table(doc, ["ID", "Prioritas", "Aksi", "Checklist", "Alasan & Validasi"], rows, widths=[0.6, 0.75, 1.65, 0.85, 2.95], font_size=7.4)
+    if gemini_analysis.get("retest_after_maintenance"):
+        add_label_value(doc, "Rencana Retest Pasca-Maintenance", clean_multiline(gemini_analysis["retest_after_maintenance"]))
 
-    retest_plan = gemini_analysis.get("retest_after_maintenance")
-    if retest_plan:
-        doc.add_heading("Rencana Retest Pasca-Maintenance", level=2)
-        if isinstance(retest_plan, list):
-            for step in retest_plan:
-                add_bullet(doc, clean_multiline(step))
-        else:
-            doc.add_paragraph(clean_multiline(retest_plan))
 
+# ---------------------------------------------------------------------------
+# Appendices (rendered AFTER body verdict & sign-off)
+# ---------------------------------------------------------------------------
 
 def add_appendix_checklist_matrix(doc: Document, checklists: list[dict[str, Any]]):
     doc.add_heading("Lampiran A — Matriks Daftar Periksa", level=1)
-    rows = [
-        [
-            checklist_id(item),
-            checklist_title(item),
-            checklist_status(item),
-            "Ya" if checklist_review(item) else "Tidak",
-            "Ya" if checklist_finding(item) else "Tidak",
-            truncate_with_marker(checklist_observation(item), 500) or "—",
-        ]
-        for item in sort_checklists(checklists)
-    ]
-    add_table(doc, ["ID", "Judul", "Status", "Tinjauan", "Temuan", "Observasi"], rows, widths=[0.65, 2.0, 0.85, 0.55, 0.55, 3.0])
+    rows = [[checklist_id(i), checklist_title(i), checklist_status(i), "Ya" if checklist_review(i) else "Tidak", "Ya" if checklist_finding(i) else "Tidak", format_observation_summary(checklist_observation(i), max_len=220)] for i in sort_checklists(checklists)]
+    add_table(doc, ["ID", "Judul", "Status", "Tinjauan", "Temuan", "Ringkasan Observasi"], rows, widths=[0.65, 1.8, 0.8, 0.55, 0.55, 2.45], font_size=7.2)
 
 
 def add_appendix_evidence_index(doc: Document, source_files: list[dict[str, Any]]):
@@ -1911,346 +1472,184 @@ def add_appendix_evidence_index(doc: Document, source_files: list[dict[str, Any]
     if not source_files:
         doc.add_paragraph("Tidak terdapat inventaris berkas sumber.")
         return
-    rows = [
-        [
-            normalize_relpath(first_nonempty(item.get("path"), item.get("relative_path"), item.get("file"), default="—")),
-            first_nonempty(item.get("category"), item.get("type"), default="—"),
-            first_nonempty(item.get("size"), item.get("bytes"), default="—"),
-            first_nonempty(item.get("sha256"), item.get("hash"), default="—"),
-        ]
-        for item in sorted(
-            source_files,
-            key=lambda x: normalize_relpath(first_nonempty(x.get("path"), x.get("relative_path"), x.get("file"), default="")).lower(),
-        )
-    ]
-    add_table(doc, ["Berkas Sumber", "Kategori", "Ukuran", "SHA-256"], rows, widths=[4.0, 1.2, 0.8, 2.0], font_size=7.2)
+    rows = [[normalize_relpath(first_nonempty(x.get("path"), x.get("file"), default="—")), first_nonempty(x.get("category"), x.get("type"), default="—"), first_nonempty(x.get("size"), default="—"), first_nonempty(x.get("sha256"), default="—")] for x in sorted(source_files, key=lambda r: normalize_relpath(first_nonempty(r.get("path"), r.get("file"), default="")).lower())]
+    add_table(doc, ["Berkas Sumber", "Kategori", "Ukuran", "SHA-256"], rows, widths=[3.6, 1.1, 0.7, 1.4], font_size=7.0)
 
 
 def add_appendix_metrics(doc: Document, metrics: dict[str, Any], recommendations: list[dict[str, Any]]):
     doc.add_heading("Lampiran C — Metrik Penting", level=1)
-    rows = [
-        ["Berkas sumber", metrics["source_files"]],
-        ["Daftar periksa", metrics["checklists"]],
-        ["Dieksekusi (selesai atau sebagian)", metrics["executed"]],
-        ["Hasil sebagian", metrics["partial"]],
-        ["Selesai", metrics["completed"]],
-        ["Belum lengkap", metrics["incomplete"]],
-        ["Temuan terkonfirmasi", metrics["findings"]],
-        ["Record tinjauan/belum lengkap", metrics["review"]],
-        ["Record dengan flag tinjauan", metrics.get("checklists_with_review_flag", 0)],
-        ["Kesalahan parsing", metrics["parse_errors"]],
+    add_table(doc, ["Metrik", "Nilai"], [
+        ["Berkas sumber", metrics["source_files"]], ["Daftar periksa", metrics["checklists"]],
+        ["Selesai", metrics["completed"]], ["Hasil sebagian", metrics["partial"]],
+        ["Belum lengkap", metrics["incomplete"]], ["Temuan terkonfirmasi", metrics["findings"]],
+        ["Record tinjauan/belum lengkap", metrics["review"]], ["Kesalahan parsing", metrics["parse_errors"]],
         ["Rekomendasi ChatGPT", len(recommendations)],
-    ]
-    add_table(doc, ["Metrik", "Nilai"], rows, widths=[4.8, 1.5])
-
-    if recommendations:
-        doc.add_heading("Distribusi Prioritas Rekomendasi", level=2)
-        counts = recommendation_priority_counts(recommendations)
-        rows2 = [[p, counts.get(p, 0)] for p in ("Critical", "High", "Medium", "Low", "Informational") if counts.get(p, 0)]
-        add_table(doc, ["Prioritas", "Jumlah"], rows2, widths=[4.8, 1.5])
+    ], widths=[4.8, 1.8])
 
 
 def add_appendix_review_items(doc: Document, checklists: list[dict[str, Any]]):
     doc.add_heading("Lampiran D — Item Tinjauan", level=1)
-    review_items = build_review_items(checklists)
-    if not review_items:
-        doc.add_paragraph("Tidak terdapat item tinjauan yang tercatat.")
-        return
-    rows = [
-        [checklist_id(item), checklist_title(item), checklist_status(item), truncate_with_marker(checklist_observation(item), 800) or "—"]
-        for item in review_items
-    ]
-    add_table(doc, ["Daftar Periksa", "Judul", "Status", "Observasi"], rows, widths=[0.8, 2.0, 1.0, 3.5])
+    items = build_review_items(checklists)
+    if items:
+        add_table(doc, ["Daftar Periksa", "Judul", "Status", "Ringkasan Observasi"], [[checklist_id(i), checklist_title(i), checklist_status(i), format_observation_summary(checklist_observation(i), max_len=280)] for i in items], widths=[0.8, 1.9, 0.9, 3.2], font_size=7.3)
 
 
 def add_appendix_recommendations(doc: Document, recommendations: list[dict[str, Any]]):
     doc.add_heading("Lampiran E — Indeks Rekomendasi Tinjauan Ahli", level=1)
     if not recommendations:
-        doc.add_paragraph("Tidak ada berkas rekomendasi ChatGPT yang tervalidasi yang disertakan.")
+        doc.add_paragraph("Tidak ada berkas rekomendasi ChatGPT yang tervalidasi.")
         return
-    rows = [
-        [rec["id"], rec["title"], rec["priority"], rec["type"], ", ".join(str(x) for x in rec["checklist_ids"]), rec["status"]]
-        for rec in recommendations
-    ]
-    add_table(doc, ["ID", "Judul", "Prioritas", "Jenis", "Daftar Periksa", "Status"], rows, widths=[0.55, 2.55, 0.8, 0.8, 1.1, 1.0])
+    add_table(doc, ["ID", "Judul", "Prioritas", "Status"], [[r["id"], r["title"], r["priority"], r["status"]] for r in recommendations], widths=[0.8, 3.8, 1.0, 1.0])
 
 
 # ---------------------------------------------------------------------------
-# Run-preserving localization (keeps badges, bold/italic, hyperlinks, fields)
-# ---------------------------------------------------------------------------
-
-PHRASE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    ("PENETRATION TEST REPORT", "LAPORAN UJI PENETRASI"),
-    ("Penetration Test Report", "Laporan Uji Penetrasi"),
-    ("Executive Summary", "Ringkasan Eksekutif"),
-    ("Scope & Rules of Engagement", "Ruang Lingkup & Aturan Pelaksanaan Pengujian"),
-    ("Assessment Coverage", "Cakupan Pengujian"),
-    ("Detailed Technical Results", "Hasil Teknis Terperinci"),
-    ("Items Requiring Manual Review", "Item yang Memerlukan Tinjauan Manual"),
-    ("Security Observations / Forensic Signals", "Observasi Keamanan / Sinyal Forensik"),
-    ("Evidence / Data Consistency Notes", "Catatan Konsistensi Evidence / Data"),
-    ("Final Sign-off Checklist", "Daftar Periksa Sign-off Akhir"),
-    ("Retest / Verification Status", "Status Retest / Verifikasi"),
-    ("Overall Conclusion", "Kesimpulan Umum"),
-    ("Recommendation priority distribution", "Distribusi Prioritas Rekomendasi"),
-    ("Evidence / Observation", "Evidence / Observasi"),
-    ("Manual review required.", "Memerlukan tinjauan manual."),
-    ("Page ", "Halaman "),
-)
-
-
-def _is_raw_evidence(value: str) -> bool:
-    s = value.lstrip()
-    return s.startswith("{") or '"requires_review"' in s or '"http_available"' in s or '"initial_status_code"' in s
-
-
-def _translate_run_text(text: str) -> str:
-    if not text or _is_raw_evidence(text):
-        return text
-    out = text
-    for src, dst in PHRASE_REPLACEMENTS:
-        if src in out:
-            out = out.replace(src, dst)
-    out = re.sub(r"\bChecklist Group\s+(\d+)\b", r"Kelompok Daftar Periksa \1", out)
-    out = re.sub(r"\bChecklist\s+(\d{1,2}-\d{3})\b", r"Daftar Periksa \1", out)
-    return out
-
-
-def localize_report_document(doc: Document) -> None:
-    def localize_paragraph(paragraph) -> None:
-        if _is_raw_evidence(paragraph.text):
-            return
-        for run in paragraph.runs:
-            if run.text:
-                updated = _translate_run_text(run.text)
-                if updated != run.text:
-                    run.text = updated
-
-    for paragraph in doc.paragraphs:
-        localize_paragraph(paragraph)
-
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                if _is_raw_evidence(cell.text):
-                    continue
-                for paragraph in cell.paragraphs:
-                    localize_paragraph(paragraph)
-
-    for section in doc.sections:
-        for paragraph in section.footer.paragraphs:
-            localize_paragraph(paragraph)
-
-
-# ---------------------------------------------------------------------------
-# Template handling
+# Template assembly & placeholder cleanup
 # ---------------------------------------------------------------------------
 
 def find_placeholder_paragraph(doc: Document, tag: str):
-    for paragraph in doc.paragraphs:
-        if tag in paragraph.text:
-            return paragraph
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for paragraph in cell.paragraphs:
-                    if tag in paragraph.text:
-                        return paragraph
+    for p in doc.paragraphs:
+        if tag in p.text:
+            return p
+    for t in doc.tables:
+        for r in t.rows:
+            for c in r.cells:
+                for p in c.paragraphs:
+                    if tag in p.text:
+                        return p
     return None
 
 
 def clear_document_body(doc: Document) -> None:
     body = doc._body._body
     for child in list(body):
-        if child.tag == qn("w:sectPr"):
-            continue
-        body.remove(child)
+        if child.tag != qn("w:sectPr"):
+            body.remove(child)
 
 
 def iter_report_blocks(doc: Document):
-    body = doc._body._body
-    for child in list(body):
-        if child.tag == qn("w:sectPr"):
-            continue
-        yield child
+    for child in list(doc._body._body):
+        if child.tag != qn("w:sectPr"):
+            yield child
 
 
 def insert_blocks_at_placeholder(target_doc: Document, tag: str, source_doc: Document) -> None:
     placeholder = find_placeholder_paragraph(target_doc, tag)
     if placeholder is None:
         raise ValueError(f"Template tag {tag!r} tidak ditemukan di template.docx.")
-    placeholder_element = placeholder._p
+    pe = placeholder._p
     for block in iter_report_blocks(source_doc):
-        placeholder_element.addprevious(deepcopy(block))
-    parent = placeholder_element.getparent()
-    parent.remove(placeholder_element)
+        pe.addprevious(deepcopy(block))
+    pe.getparent().remove(pe)
 
 
-def build_body_document(
-    template_path: Path,
-    meta: dict[str, Any],
-    metrics: dict[str, Any],
-    checklists: list[dict[str, Any]],
-    findings: list[dict[str, Any]],
-    recommendations: list[dict[str, Any]],
-    evidence: dict[str, Any],
-    evidence_path: Path,
-    recommendation_path: Path | None,
-    recommendation_errors: list[str],
-    report_time: str,
-    gemini_analysis: dict[str, Any] | None = None,
-) -> Document:
+def clean_template_placeholders(doc: Document, mapping: dict[str, str] | None = None) -> None:
+    repl = dict(DEFAULT_SIGN_PLACEHOLDERS)
+    if mapping:
+        repl.update(mapping)
+
+    def _clean_paras(paras):
+        for p in paras:
+            txt = p.text
+            if "${" not in txt:
+                continue
+            new_txt = txt
+            for k, v in repl.items():
+                if k in new_txt:
+                    new_txt = new_txt.replace(k, v)
+            new_txt = PLACEHOLDER_RE.sub("[Belum Diisi]", new_txt)
+            if new_txt != txt:
+                p.text = new_txt
+
+    _clean_paras(doc.paragraphs)
+    for t in doc.tables:
+        for r in t.rows:
+            for c in r.cells:
+                _clean_paras(c.paragraphs)
+    for section in doc.sections:
+        _clean_paras(section.header.paragraphs)
+        _clean_paras(section.footer.paragraphs)
+
+
+def build_body_document(template_path: Path, meta: dict[str, Any], metrics: dict[str, Any], checklists: list[dict[str, Any]], findings: list[dict[str, Any]], recommendations: list[dict[str, Any]], evidence: dict[str, Any], evidence_path: Path, recommendation_path: Path | None, recommendation_errors: list[str], report_time: str, gemini_analysis: dict[str, Any] | None = None, loc_map: dict[str, dict[str, str]] | None = None) -> Document:
     doc = Document(template_path)
     clear_document_body(doc)
     style_document(doc)
+    verdict = build_security_verdict(evidence, metrics, checklists, findings)
 
     add_cover(doc, meta, evidence_path, recommendation_path if recommendations else None, gemini_analysis=gemini_analysis)
     doc.add_page_break()
-
-    add_executive_summary(doc, meta, metrics, checklists, findings, recommendations)
+    add_executive_summary(doc, meta, metrics, checklists, findings, recommendations, verdict, loc_map=loc_map)
     add_scope_roe(doc, meta, evidence)
     add_methodology(doc, evidence, checklists)
     add_coverage(doc, checklists)
     add_detailed_results(doc, checklists)
-    add_findings(doc, findings)
+    add_findings(doc, findings, loc_map=loc_map)
     add_manual_review(doc, checklists, recommendations)
     add_security_observations(doc, checklists)
     add_limitations(doc, evidence, checklists)
     add_recommendations(doc, recommendations)
     add_retest(doc, evidence)
-    add_conclusion(doc, metrics, findings, checklists)
+    add_conclusion(doc, metrics, findings, checklists, verdict, loc_map=loc_map)
     add_consistency_notes(doc, evidence, metrics, recommendation_errors)
     add_signoff(doc, meta, metrics, report_time)
     add_gemini_advisory(doc, gemini_analysis)
-
-    localize_report_document(doc)
     return doc
 
 
-def build_appendix_document(
-    template_path: Path,
-    checklists: list[dict[str, Any]],
-    source_files: list[dict[str, Any]],
-    metrics: dict[str, Any],
-    recommendations: list[dict[str, Any]],
-) -> Document:
+def build_appendix_document(template_path: Path, checklists: list[dict[str, Any]], source_files: list[dict[str, Any]], metrics: dict[str, Any], recommendations: list[dict[str, Any]]) -> Document:
     doc = Document(template_path)
     clear_document_body(doc)
     style_document(doc)
-    doc.add_page_break()
-
     add_appendix_checklist_matrix(doc, checklists)
     add_appendix_evidence_index(doc, source_files)
     add_appendix_metrics(doc, metrics, recommendations)
     add_appendix_review_items(doc, checklists)
     add_appendix_recommendations(doc, recommendations)
-
-    localize_report_document(doc)
     return doc
 
 
-# ---------------------------------------------------------------------------
-# Report generation
-# ---------------------------------------------------------------------------
-
 def validate_project_identity(active: dict[str, Any], evidence: dict[str, Any]) -> None:
     active_id = str(active.get("project_id") or "").strip()
-    evidence_id = first_nonempty(
-        deep_get(evidence, "project.project_id"),
-        deep_get(evidence, "project_metadata.assessment.yaml.project_id"),
-        evidence.get("project_id"),
-        default="",
-    ).strip()
+    evidence_id = first_nonempty(deep_get(evidence, "project.project_id"), deep_get(evidence, "project_metadata.assessment.yaml.project_id"), evidence.get("project_id"), default="").strip()
     if active_id and evidence_id and active_id != evidence_id:
-        raise ValueError(
-            f"Project identity mismatch: active-project.yaml={active_id!r}, evidence={evidence_id!r}."
-        )
+        raise ValueError(f"Project identity mismatch: active={active_id!r}, evidence={evidence_id!r}.")
 
 
-def generate_report(
-    project_root: Path,
-    active: dict[str, Any],
-    evidence: dict[str, Any],
-    evidence_path: Path,
-    recommendations: list[dict[str, Any]],
-    recommendation_errors: list[str],
-    recommendation_path: Path | None,
-    output_path: Path,
-    template_path: Path,
-    report_time: str,
-    gemini_analysis: dict[str, Any] | None = None,
-) -> None:
+def generate_report(project_root: Path, active: dict[str, Any], evidence: dict[str, Any], evidence_path: Path, recommendations: list[dict[str, Any]], recommendation_errors: list[str], recommendation_path: Path | None, output_path: Path, template_path: Path, report_time: str, gemini_analysis: dict[str, Any] | None = None) -> None:
     checklists = extract_checklists(evidence, project_root=project_root)
     source_files = extract_source_files(evidence)
     findings = extract_findings(evidence)
     meta = extract_project_metadata(evidence, active, project_root=project_root)
     metrics = extract_metrics(evidence, checklists, source_files, findings)
+    loc_map = load_optional_location_map(project_root)
 
-    body_doc = build_body_document(
-        template_path=template_path,
-        meta=meta,
-        metrics=metrics,
-        checklists=checklists,
-        findings=findings,
-        recommendations=recommendations,
-        evidence=evidence,
-        evidence_path=evidence_path,
-        recommendation_path=recommendation_path,
-        recommendation_errors=recommendation_errors,
-        report_time=report_time,
-        gemini_analysis=gemini_analysis,
-    )
-    appendix_doc = build_appendix_document(
-        template_path=template_path,
-        checklists=checklists,
-        source_files=source_files,
-        metrics=metrics,
-        recommendations=recommendations,
-    )
+    body_doc = build_body_document(template_path, meta, metrics, checklists, findings, recommendations, evidence, evidence_path, recommendation_path, recommendation_errors, report_time, gemini_analysis=gemini_analysis, loc_map=loc_map)
+    appendix_doc = build_appendix_document(template_path, checklists, source_files, metrics, recommendations)
 
     final_doc = Document(template_path)
     insert_blocks_at_placeholder(final_doc, BODYREPORT_TAG, body_doc)
     insert_blocks_at_placeholder(final_doc, LAMPIRANREPORT_TAG, appendix_doc)
-
-    remaining = []
-    for paragraph in final_doc.paragraphs:
-        if BODYREPORT_TAG in paragraph.text:
-            remaining.append(BODYREPORT_TAG)
-        if LAMPIRANREPORT_TAG in paragraph.text:
-            remaining.append(LAMPIRANREPORT_TAG)
-    for table in final_doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                if BODYREPORT_TAG in cell.text:
-                    remaining.append(BODYREPORT_TAG)
-                if LAMPIRANREPORT_TAG in cell.text:
-                    remaining.append(LAMPIRANREPORT_TAG)
-    if remaining:
-        raise RuntimeError("Template tag masih tersisa setelah proses generate: " + ", ".join(sorted(set(remaining))))
+    clean_template_placeholders(final_doc)
 
     ensure_dir(output_path.parent)
     final_doc.save(output_path)
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate deterministic penetration-test Word report.")
-    parser.add_argument("--project-root", default=None)
-    parser.add_argument("--recommendation-file", default=None)
-    parser.add_argument("--output", default=None)
-    parser.add_argument("--template", default=None)
-    parser.add_argument("--repo-root", default=None)
-    parser.add_argument("--report-time", default=None, help="Optional ISO timestamp for deterministic sign-off.")
-    parser.add_argument("--no-recommendations", action="store_true")
-    parser.add_argument("--gemini-analyze", action="store_true", help="Collect compact evidence summary and request advisory analysis from Gemini API.")
-    parser.add_argument("--gemini-model", default=None, help="Gemini model name (defaults to gemini_advisor.DEFAULT_MODEL / gemini-2.5-flash).")
-    parser.add_argument("--gemini-timeout", type=int, default=60, help="HTTP timeout in seconds for Gemini API.")
-    parser.add_argument("--save-gemini-analysis", default=None, help="Output JSON path for Gemini analysis (defaults to <project_root>/23-final-sign-off/gemini-analysis.json).")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {SCRIPT_VERSION}")
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description="Generate deterministic penetration-test Word report.")
+    p.add_argument("--project-root", default=None)
+    p.add_argument("--recommendation-file", default=None)
+    p.add_argument("--output", default=None)
+    p.add_argument("--template", default=None)
+    p.add_argument("--repo-root", default=None)
+    p.add_argument("--report-time", default=None)
+    p.add_argument("--no-recommendations", action="store_true")
+    p.add_argument("--gemini-analyze", action="store_true")
+    p.add_argument("--gemini-model", default=None)
+    p.add_argument("--gemini-timeout", type=int, default=60)
+    p.add_argument("--save-gemini-analysis", default=None)
+    p.add_argument("--version", action="version", version=f"%(prog)s {SCRIPT_VERSION}")
+    return p.parse_args()
 
 
 def main() -> int:
@@ -2259,7 +1658,6 @@ def main() -> int:
         repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else find_repo_root(Path(__file__).resolve().parent)
         active = load_active_project(repo_root)
         project_root = resolve_project_root(repo_root, active, args.project_root)
-
         evidence, evidence_path = load_evidence(project_root)
         validate_project_identity(active, evidence)
 
@@ -2270,87 +1668,48 @@ def main() -> int:
         recommendation_errors: list[str] = []
         recommendation_path: Path | None = None
         recommendations: list[dict[str, Any]] = []
-
         if not args.no_recommendations:
-            project_id = first_nonempty(deep_get(evidence, "project.project_id"), evidence.get("project_id"), active.get("project_id"), default="")
+            pid = first_nonempty(deep_get(evidence, "project.project_id"), evidence.get("project_id"), active.get("project_id"), default="")
             if args.recommendation_file:
                 recommendation_path = Path(args.recommendation_file).expanduser()
                 if not recommendation_path.is_absolute():
                     recommendation_path = repo_root / recommendation_path
                 if recommendation_path.is_file():
-                    rec_data = load_yaml(recommendation_path)
-                    recommendations, recommendation_errors = validate_recommendations(rec_data, project_id, checklists, source_files, project_root)
+                    recommendations, recommendation_errors = validate_recommendations(load_yaml(recommendation_path), pid, checklists, source_files, project_root)
                 else:
                     recommendation_errors.append(f"Recommendation file not found: {recommendation_path}")
             else:
-                recommendations, recommendation_errors, recommendation_path = load_optional_recommendations(
-                    project_root, project_id, checklists, source_files
-                )
+                recommendations, recommendation_errors, recommendation_path = load_optional_recommendations(project_root, pid, checklists, source_files)
 
         output_path = Path(args.output).expanduser() if args.output else project_root / FINAL_DIRNAME / OUTPUT_DOCX
         if not output_path.is_absolute():
             output_path = project_root / output_path
 
-        template_path = (Path(args.template).expanduser() if args.template else repo_root / TEMPLATE_RELATIVE)
-        if not template_path.is_absolute():
-            template_path = repo_root / template_path
-        template_path = template_path.resolve()
+        template_path = (Path(args.template).expanduser() if args.template else repo_root / TEMPLATE_RELATIVE).resolve()
         if not template_path.is_file():
             raise FileNotFoundError(f"Template report tidak ditemukan: {template_path}")
 
         report_time = (args.report_time or "").strip() or utc_now_iso()
-
         gemini_analysis: dict[str, Any] | None = None
-        gemini_out_path = (
-            Path(args.save_gemini_analysis).expanduser()
-            if args.save_gemini_analysis
-            else project_root / FINAL_DIRNAME / GEMINI_ANALYSIS_FILE
-        )
-        if not gemini_out_path.is_absolute():
-            gemini_out_path = project_root / gemini_out_path
+        gemini_out = Path(args.save_gemini_analysis).expanduser() if args.save_gemini_analysis else project_root / FINAL_DIRNAME / GEMINI_ANALYSIS_FILE
+        if not gemini_out.is_absolute():
+            gemini_out = project_root / gemini_out
 
         if args.gemini_analyze:
             advisor = _load_gemini_advisor()
-            if advisor is None:
-                print("[WARN] gemini_advisor.py tidak dapat dimuat; lanjutkan tanpa analisis Gemini.")
-            else:
-                model_name = (args.gemini_model or "").strip() or _default_gemini_model(advisor)
+            if advisor is not None:
                 try:
-                    compact_payload = advisor.build_compact_payload(
-                        evidence=evidence,
-                        checklists=checklists,
-                        findings=findings,
-                    )
-                    analyzed = advisor.analyze_with_gemini(
-                        compact_payload,
-                        model=model_name,
-                        timeout=args.gemini_timeout,
-                    )
+                    model_name = (args.gemini_model or "").strip() or _default_gemini_model(advisor)
+                    payload = advisor.build_compact_payload(evidence=evidence, checklists=checklists, findings=findings)
+                    analyzed = advisor.analyze_with_gemini(payload, model=model_name, timeout=args.gemini_timeout)
                     if isinstance(analyzed, dict):
                         gemini_analysis = analyzed
-                        advisor.save_analysis(gemini_out_path, gemini_analysis)
-                        print(f"[PASS] Gemini analysis saved: {gemini_out_path}")
+                        advisor.save_analysis(gemini_out, gemini_analysis)
+                        print(f"[PASS] Gemini analysis saved: {gemini_out}")
                 except Exception as exc:
                     print(f"[WARN] Gemini analysis gagal ({exc}); lanjutkan pembuatan DOCX berbasis evidence.")
 
-        if recommendation_errors:
-            print(f"[WARN] Recommendation validation failed ({len(recommendation_errors)} issue(s)); excluded.")
-            for error in recommendation_errors:
-                print(f"       - {error}")
-
-        generate_report(
-            project_root=project_root,
-            active=active,
-            evidence=evidence,
-            evidence_path=evidence_path,
-            recommendations=recommendations,
-            recommendation_errors=recommendation_errors,
-            recommendation_path=recommendation_path,
-            output_path=output_path,
-            template_path=template_path,
-            report_time=report_time,
-            gemini_analysis=gemini_analysis,
-        )
+        generate_report(project_root, active, evidence, evidence_path, recommendations, recommendation_errors, recommendation_path, output_path, template_path, report_time, gemini_analysis=gemini_analysis)
         print(f"[PASS] Word report generated: {output_path}")
         return 0
     except KeyboardInterrupt:

@@ -57,7 +57,7 @@ except ImportError:
     raise SystemExit(2)
 
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.0"
 
 # Project selection is driven by active-project.yaml.
 # The legacy default project is retained only as a compatibility fallback
@@ -114,7 +114,7 @@ STRUCTURED_EXTENSIONS = {".json", ".yaml", ".yml", ".csv"}
 
 SKIP_DIR_NAMES = {
     ".git", ".hg", ".svn", "__pycache__", ".venv", "venv",
-    "node_modules", ".pytest_cache",
+    "node_modules", ".pytest_cache", ".runtime",
 }
 
 # Obvious credential/session material. These are redacted in the report bundle.
@@ -1310,7 +1310,7 @@ berbasis evidence dengan struktur minimal berikut:
 - Gunakan tabel untuk checklist, findings, review items, dan evidence index.
 - Gunakan kode/fenced block hanya untuk request/response atau artefak teknis
   yang memang perlu ditampilkan.
-- Jangan tampilkan secret yang sudah direda ksi.
+- Jangan tampilkan secret yang sudah diredaksi.
 
 ### 5. Validasi internal sebelum finalisasi
 
@@ -1509,6 +1509,86 @@ def write_json(path: Path, data: Any) -> None:
     )
 
 
+
+
+PHASE_DOMAIN_HINTS: dict[str, tuple[str, str, str]] = {
+    "02": ("Recon & Exposure", "Backend / Infra", "Periksa artefak reconnaissance & header eksposur terkait."),
+    "03": ("Transport & TLS", "Infra / Proxy", "Periksa konfigurasi vhost/reverse proxy, TLS, dan redirect."),
+    "04": ("Web Server Configuration", "Infra / Proxy", "Periksa konfigurasi server web & modul endpoint terkait."),
+    "05": ("Input & Validasi", "App / QA", "Periksa validasi parameter & penanganan input."),
+    "06": ("Autentikasi", "Backend / Auth", "Periksa alur autentikasi & kontrol kredensial."),
+    "07": ("Otorisasi & Akses Data", "Backend / Auth", "Periksa kontrol akses objek/record, peran, dan query tenant/user."),
+    "08": ("Manajemen Sesi & Cookie", "Backend / Auth", "Periksa atribut cookie, timeout, dan siklus hidup sesi."),
+    "09": ("Konfigurasi & Error Handling", "App / QA", "Periksa penanganan error, mode debug, dan hardening."),
+}
+
+
+def _infer_finding_location_entry(index: int, finding: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    fid = f"F-{index:03d}"
+    src = str(finding.get("source_file") or "").replace("\\", "/")
+    loc = str(finding.get("location") or "")
+    combined = f"{src} {loc}"
+
+    cids = sorted(set(CHECKLIST_ID_RE.findall(combined)))
+    prefix = cids[0].split("-", 1)[0].zfill(2) if cids else ""
+    if not prefix:
+        m = re.match(r"^(\d{2})-", src)
+        if m:
+            prefix = m.group(1)
+
+    area, owner, hint_base = PHASE_DOMAIN_HINTS.get(
+        prefix,
+        ("Temuan Terkonfirmasi", "Backend / Infra", "Lengkapi pemetaan menu/rute saat review & retest."),
+    )
+    cid_note = f" (cek {', '.join(cids[:3])})" if cids else ""
+    route_hint = f"{src or 'evidence'} — {hint_base}{cid_note}"
+    title = f"Temuan {index} ({cids[0]})" if cids else f"Temuan {index}"
+
+    return fid, {
+        "title": title,
+        "area": area,
+        "route_hint": route_hint,
+        "owner": owner,
+        "source_file": src,
+        "location": loc,
+        "checklist_hints": cids,
+    }
+
+
+def build_finding_locations(
+    findings: list[dict[str, Any]],
+    existing_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    existing: dict[str, Any] = {}
+    if existing_path is not None and existing_path.is_file():
+        try:
+            loaded = json.loads(existing_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for idx, finding in enumerate(findings, start=1):
+        fid, generated = _infer_finding_location_entry(idx, finding)
+        prev = existing.get(fid)
+        if isinstance(prev, dict):
+            merged = dict(generated)
+            for k in ("title", "area", "route_hint", "owner"):
+                val = prev.get(k)
+                if isinstance(val, str) and val.strip():
+                    merged[k] = val.strip()
+            result[fid] = merged
+        else:
+            result[fid] = generated
+
+    for k, v in existing.items():
+        if k not in result and isinstance(v, dict):
+            result[k] = v
+
+    return result
+
+
 def write_outputs(root: Path, bundle: dict[str, Any]) -> dict[str, Path]:
     outdir = root / "23-final-sign-off"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1542,10 +1622,19 @@ def write_outputs(root: Path, bundle: dict[str, Any]) -> dict[str, Path]:
     prompt = make_prompt(bundle)
     prompt_path.write_text(prompt, encoding="utf-8")
 
+    locations_path = outdir / "finding-locations.json"
+    findings = bundle.get("aggregate", {}).get("findings", [])
+    locations = build_finding_locations(
+        findings if isinstance(findings, list) else [],
+        existing_path=locations_path,
+    )
+    write_json(locations_path, locations)
+
     return {
         "evidence_json": evidence_json_path,
         "evidence_yaml": evidence_yaml_path,
         "prompt": prompt_path,
+        "finding_locations": locations_path,
     }
 
 
@@ -1690,6 +1779,7 @@ def main() -> int:
         print(f"[PASS] Evidence JSON : {outputs['evidence_json']}")
         print(f"[PASS] Evidence YAML : {outputs['evidence_yaml']}")
         print(f"[PASS] Prompt        : {outputs['prompt']}")
+        print(f"[PASS] Locations JSON: {outputs['finding_locations']}")
 
         if args.stdout:
             print()

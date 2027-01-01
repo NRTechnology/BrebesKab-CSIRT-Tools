@@ -36,7 +36,7 @@ except ImportError:
     sys.exit(1)
 
 
-SCRIPT_VERSION = "1.5.5"
+SCRIPT_VERSION = "1.5.6"
 PROJECT_ID_PATTERN = re.compile(r"^PENTEST-[0-9]{4}-[0-9]{3,}$")
 ALLOWED_ENVIRONMENTS = ("Production", "Staging", "Pre-Production")
 ALLOWED_ASSESSMENT_TYPES = ("Black Box", "Grey Box", "White Box")
@@ -73,6 +73,14 @@ PHASE_DEFINITIONS: tuple[dict[str, str], ...] = (
 # feedback and score history only.
 SCORING_SCHEMA_VERSION = "1.0"
 CANONICAL_WORDLIST_MANIFEST = "config/dictionaries/directory/manifest.json"
+
+CHECKLIST_TEMPLATE_CANDIDATES: tuple[Path, ...] = (
+    Path("config") / "checklists" / "checklist.yaml",
+    Path("config") / "checklist.yaml",
+    Path("templates") / "checklist.yaml",
+    Path("reports") / "templates" / "checklist.yaml",
+    Path("projects") / "PENTEST-2026-002" / "checklist.yaml",
+)
 
 WORDLIST_SCORING_CONFIG = """schema_version: '1.0'
 model: 'fuzzy-wordlist-adaptive'
@@ -375,6 +383,33 @@ def write_text_if_missing(path: Path, content: str) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8", newline="\n")
     return True
+
+
+def resolve_checklist_template(repo_root: Path) -> Path | None:
+    """Return the first available shared checklist template in the repository."""
+    for rel_path in CHECKLIST_TEMPLATE_CANDIDATES:
+        candidate = repo_root / rel_path
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def seed_project_checklist(project_dir: Path, repo_root: Path) -> tuple[bool, Path | None]:
+    """
+    Seed checklist.yaml into project_dir from a shared repository template
+    without overwriting an existing checklist.yaml.
+    """
+    dest_path = project_dir / "checklist.yaml"
+    if dest_path.exists():
+        return False, None
+
+    template_path = resolve_checklist_template(repo_root)
+    if template_path is None:
+        return False, None
+
+    content = template_path.read_text(encoding="utf-8-sig")
+    created = write_text_if_missing(dest_path, content)
+    return (created, template_path) if created else (False, None)
 
 
 def ensure_directory(path: Path) -> bool:
@@ -925,6 +960,11 @@ def create_project(
         timestamp=timestamp,
     )
 
+    checklist_created, checklist_source = seed_project_checklist(
+        project_dir,
+        repository_root(),
+    )
+
     key_activity_created = False
     if key_created and activity_created:
         append_activity_record(
@@ -954,6 +994,14 @@ def create_project(
     print("[PASS] Timeline tersedia.")
     print("[PASS] assessment.yaml tersedia.")
     print("[PASS] README.md tersedia.")
+
+    if checklist_created and checklist_source is not None:
+        rel_src = checklist_source.relative_to(repository_root()).as_posix()
+        print(f"[PASS] checklist.yaml di-seed dari {rel_src}.")
+    elif (project_dir / "checklist.yaml").is_file():
+        print("[INFO] checklist.yaml sudah ada; tidak ditimpa.")
+    else:
+        print("[WARN] Template checklist.yaml tidak ditemukan; checklist.yaml tidak dibuat.")
 
     if scoring_created:
         print("[PASS] scoring/config/scoring.yaml dibuat.")
