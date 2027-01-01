@@ -17,7 +17,8 @@ Safety boundary
 - Same-origin only.
 - Uses candidates produced by discovery.py; it does not crawl for new
   candidates.
-- Reuses the existing authenticated session artifact.
+- Reuses the existing authenticated session artifact (Phase 06 preferred,
+  with Phase 07 fallback).
 - Multipart POST is limited to discovered upload candidates.
 - Test artifacts are generated locally and are benign.
 - Test files are locally generated and benign; markers are only for controlled evidence.
@@ -39,26 +40,40 @@ import re
 import sys
 import tempfile
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse, urljoin, parse_qs
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import yaml
-from html.parser import HTMLParser
 
 try:
     SCRIPTS_DIR = Path(__file__).resolve().parents[1]
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
-    from context import load_active_context, get_active_project_path
+    from context import get_active_project_path, load_active_context
     from secrets import decrypt
 except ImportError as exc:
     raise SystemExit(f"[ERROR] Modul context/secrets tidak dapat dimuat: {exc}")
 
+try:
+    from form_data_generator import FormPolicy, generate_form_values
+
+    HAS_FORM_DATA_GENERATOR = True
+except ImportError:
+    HAS_FORM_DATA_GENERATOR = False
+
+try:
+    from js_validation_extractor import extract_validation_from_sources
+
+    HAS_JS_EXTRACTOR = True
+except ImportError:
+    HAS_JS_EXTRACTOR = False
+
 
 SCRIPT_NAME = "validation.py"
-SCRIPT_VERSION = "1.0.0-browser"
+SCRIPT_VERSION = "1.1.0-browser"
 CHECKLIST_ID = "10-007"
 CHECKLIST_NAME = "File Upload Content Validation"
 PHASE_NAME = "10 File Upload"
@@ -183,8 +198,11 @@ TEST_MATRIX: List[Dict[str, Any]] = [
 ]
 
 
-
 class ExecutionError(RuntimeError):
+    pass
+
+
+class FormReconstructionError(RuntimeError):
     pass
 
 
@@ -211,6 +229,8 @@ def project_context() -> Tuple[Any, Path, str]:
 
 def validation_dir(project_path: Path) -> Path:
     return project_path / "10-file-upload" / "validation"
+
+
 def artifact_path(project_path: Path) -> Path:
     return validation_dir(project_path) / "validation.yaml"
 
@@ -232,7 +252,17 @@ def discovery_evidence_path(project_path: Path) -> Path:
 
 
 def session_path(project_path: Path) -> Path:
-    return project_path / "07-authentication" / "session" / "session.yaml"
+    candidates = [
+        project_path / "06-session" / "session" / "session.yaml",
+        project_path / "06-session" / "session.yaml",
+        project_path / "06-authentication" / "session" / "session.yaml",
+        project_path / "06-authentication" / "session.yaml",
+        project_path / "07-authentication" / "session" / "session.yaml",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[0]
 
 
 def load_yaml(path: Path) -> Any:
@@ -269,6 +299,7 @@ def methodology_definition(method: str = "requests") -> Dict[str, Any]:
         "magic_signature_consistency_test": True,
         "benign_generated_files": True,
         "form_reconstruction": True,
+        "form_data_generator_used": HAS_FORM_DATA_GENERATOR,
         "csrf_from_live_form": True,
         "browser_simulator": method == "browser-simulator",
         "playwright_chromium": method == "browser-simulator",
@@ -284,6 +315,8 @@ def methodology_definition(method: str = "requests") -> Dict[str, Any]:
         "automatic_finding": False,
         "forensic_evidence_preserved": True,
     }
+
+
 def same_origin(url: str, target_url: str) -> bool:
     a = urlparse(url)
     b = urlparse(target_url)
@@ -355,26 +388,36 @@ def load_discovery(project_path: Path) -> Dict[str, Any]:
     return data
 
 
-def load_session_data(project_path: Path) -> Dict[str, Any]:
+def load_session_data(project_path: Path) -> Tuple[Dict[str, Any], Path]:
     path = session_path(project_path)
     if not path.exists():
         raise ExecutionError(f"Session artifact tidak ditemukan: {path}")
     data = load_yaml(path)
     if not isinstance(data, dict):
         raise ExecutionError("session.yaml bukan object YAML yang valid.")
-    return data
+    return data, path
 
 
-def decrypt_session_candidates(session_data: Dict[str, Any], project_id: str, target_url: str) -> List[Dict[str, str]]:
+def decrypt_session_candidates(
+    session_data: Dict[str, Any],
+    project_id: str,
+    target_url: str,
+    session_id: Optional[str] = None,
+) -> List[Dict[str, str]]:
     records = session_data.get("sessions")
     if not isinstance(records, list):
         raise ExecutionError("Field sessions pada session.yaml tidak valid.")
 
     target_host = (urlparse(target_url).hostname or "").lower()
     usable: List[Dict[str, str]] = []
+    errors: List[str] = []
 
     for record in records:
         if not isinstance(record, dict):
+            continue
+
+        rec_id = str(record.get("session_id") or record.get("id") or "").strip()
+        if session_id and rec_id != session_id:
             continue
 
         outcome = str(
@@ -410,11 +453,13 @@ def decrypt_session_candidates(session_data: Dict[str, Any], project_id: str, ta
 
         try:
             value = decrypt(encrypted, project_id=project_id)
-        except Exception:
+        except Exception as exc:
+            errors.append(f"{rec_id or name}: {type(exc).__name__}: {exc}")
             continue
 
         usable.append(
             {
+                "session_id": rec_id,
                 "name": name,
                 "value": value,
                 "type": auth_type,
@@ -424,9 +469,10 @@ def decrypt_session_candidates(session_data: Dict[str, Any], project_id: str, ta
         )
 
     if not usable:
+        detail = f" Error dekripsi: {'; '.join(errors[:3])}" if errors else ""
         raise ExecutionError(
             "Tidak ditemukan authenticated session SUCCESS yang dapat digunakan "
-            "untuk target discovery."
+            f"untuk target discovery.{detail}"
         )
 
     return usable
@@ -492,9 +538,6 @@ def usable_candidates(
             for item in file_inputs
         )
 
-        # Browser/JS-only signals are not enough to construct a safe multipart
-        # request because their field name is unknown. Keep them in evidence,
-        # but only execute candidates with a known file input.
         if not has_file_input:
             continue
 
@@ -516,10 +559,6 @@ def choose_field(candidate: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-class FormReconstructionError(RuntimeError):
-    pass
-
-
 class FormHTMLParser(HTMLParser):
     """Small dependency-free HTML form parser for deterministic reconstruction."""
 
@@ -527,7 +566,6 @@ class FormHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.forms: List[Dict[str, Any]] = []
         self._form: Optional[Dict[str, Any]] = None
-        self._control: Optional[Dict[str, Any]] = None
         self._textarea: Optional[Dict[str, Any]] = None
         self._select: Optional[Dict[str, Any]] = None
         self._option: Optional[Dict[str, Any]] = None
@@ -643,27 +681,12 @@ def _is_csrf_control(control: Dict[str, Any]) -> bool:
     )
 
 
-def _safe_length(a: Dict[str, str], default: int = 24) -> int:
-    try:
-        minimum = max(0, int(a.get("minlength", "0") or 0))
-    except ValueError:
-        minimum = 0
-    try:
-        maximum = int(a.get("maxlength", "") or 0)
-    except ValueError:
-        maximum = 0
-    if maximum > 0:
-        return max(1, min(maximum, max(minimum, default)))
-    return max(minimum, default)
-
-
 def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
     """Handle common HTML pattern forms without pretending to be a regex solver."""
     p = pattern.strip()
     if not p:
         return None
 
-    # Common exact character classes.
     m = re.fullmatch(r"\[A-Z\]\{(\d+)(?:,(\d+))?\}", p)
     if m:
         n = int(m.group(1))
@@ -684,7 +707,6 @@ def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
         n = int(m.group(1))
         return "A" * min(maximum, max(n, minimum))
 
-    # Common combined forms such as [A-Z]{3}[0-9]{4}.
     tokens = re.findall(r"\[[^\]]+\]\{(\d+)(?:,(\d+))?\}", p)
     classes = re.findall(r"\[([^\]]+)\]\{", p)
     if tokens and len(tokens) == len(classes):
@@ -697,7 +719,6 @@ def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
         if minimum <= len(value) <= maximum:
             return value
 
-    # Very common literal-prefix pattern: ^ABC[0-9]+$
     m = re.fullmatch(r"\^([A-Za-z]+)\[0-9\]\{(\d+)(?:,(\d+))?\}\$", p)
     if m:
         n = int(m.group(2))
@@ -727,7 +748,6 @@ def _generate_number(a: Dict[str, str]) -> str:
     value = minimum
     if value > maximum:
         value = maximum
-    # Align to step from min where possible.
     if step:
         value = minimum + ((value - minimum) // step) * step
 
@@ -758,8 +778,6 @@ def _generate_control_value(control: Dict[str, Any]) -> Tuple[Optional[str], str
         return original, "hidden_original_value"
 
     if typ in {"password"} or _is_sensitive_name(name):
-        # Do not invent credentials/OTP/secrets. Existing non-empty values are
-        # still not copied into evidence; the caller may classify unresolved.
         return None, "sensitive_field_requires_existing_application_value"
 
     if typ in {"checkbox"}:
@@ -778,10 +796,7 @@ def _generate_control_value(control: Dict[str, Any]) -> Tuple[Optional[str], str
             and x.get("value") != ""
             and "disabled" not in (x.get("attrs") or {})
         ]
-        selected = [
-            x for x in valid
-            if x.get("selected")
-        ]
+        selected = [x for x in valid if x.get("selected")]
         choice = (selected or valid[:1])
         if choice:
             return str(choice[0].get("value") or ""), "select_valid_option"
@@ -841,15 +856,67 @@ def _form_matches(form: Dict[str, Any], page_url: str, action_url: str) -> bool:
     return same_origin(form_action, action_url) and form_action.rstrip("/") == action_url.rstrip("/")
 
 
+def _control_to_generator_field(control: Dict[str, Any]) -> Dict[str, Any]:
+    a = _control_attrs(control)
+    typ = str(control.get("type") or "text").lower()
+    name = str(control.get("name") or "").strip()
+    options: List[str] = []
+    default_val: Optional[str] = str(control.get("value") or "") if "value" in control else None
+
+    if typ == "select":
+        for opt in control.get("options") or []:
+            if not isinstance(opt, dict):
+                continue
+            oa = opt.get("attrs") or {}
+            if "disabled" in oa:
+                continue
+            ov = str(opt.get("value") or "").strip()
+            if ov:
+                options.append(ov)
+                if opt.get("selected") and not default_val:
+                    default_val = ov
+    elif typ == "radio" and default_val:
+        options.append(default_val)
+
+    def _opt_int(raw: str) -> Optional[int]:
+        try:
+            return int(raw) if raw != "" else None
+        except ValueError:
+            return None
+
+    def _opt_float(raw: str) -> Optional[float]:
+        try:
+            return float(raw) if raw != "" else None
+        except ValueError:
+            return None
+
+    return {
+        "name": name,
+        "input_type": typ,
+        "required": "required" in a,
+        "disabled": "disabled" in a,
+        "readonly": "readonly" in a,
+        "pattern": a.get("pattern") or None,
+        "min_value": _opt_float(a.get("min", "")),
+        "max_value": _opt_float(a.get("max", "")),
+        "step": _opt_float(a.get("step", "")),
+        "min_length": _opt_int(a.get("minlength", "")),
+        "max_length": _opt_int(a.get("maxlength", "")),
+        "accept": a.get("accept", ""),
+        "default_value": default_val,
+        "options": options,
+    }
+
+
 def reconstruct_form(
     session: requests.Session,
     candidate: Dict[str, Any],
     timeout: int,
+    seed_key: str = "10-007",
 ) -> Dict[str, Any]:
     """GET the real form and reconstruct valid multipart text fields."""
     page_url = str(candidate.get("page_url") or "").strip()
     action_url = str(candidate.get("action_url") or "").strip()
-    method = str(candidate.get("method") or "POST").upper()
 
     if not page_url or not action_url:
         raise FormReconstructionError("page_url/action_url tidak lengkap.")
@@ -862,16 +929,15 @@ def reconstruct_form(
             f"GET form gagal HTTP {response.status_code}."
         )
 
+    html_text = response.text
     parser = FormHTMLParser()
-    parser.feed(response.text)
+    parser.feed(html_text)
 
     matching = [
         form for form in parser.forms
         if _form_matches(form, page_url, action_url)
     ]
 
-    # Some applications omit action; if there is exactly one form on the page,
-    # safely use it only when its effective action is the candidate action.
     if not matching:
         for form in parser.forms:
             effective = urljoin(page_url, str(form.get("action") or ""))
@@ -901,7 +967,14 @@ def reconstruct_form(
     unresolved: List[Dict[str, str]] = []
     csrf_fields: List[str] = []
 
-    # First pass: normal controls and selected radio/checkbox handling.
+    js_hints: Dict[str, Any] = {}
+    if HAS_JS_EXTRACTOR:
+        try:
+            report = extract_validation_from_sources([html_text])
+            js_hints = report.hints or {}
+        except Exception:
+            js_hints = {}
+
     radio_groups: Dict[str, List[Dict[str, Any]]] = {}
     for control in controls:
         if not isinstance(control, dict):
@@ -910,6 +983,39 @@ def reconstruct_form(
         name = str(control.get("name") or "").strip()
         if typ == "radio" and name:
             radio_groups.setdefault(name, []).append(control)
+
+    generated_map: Dict[str, Any] = {}
+    if HAS_FORM_DATA_GENERATOR:
+        gen_fields = []
+        for control in controls:
+            if not isinstance(control, dict):
+                continue
+            typ = str(control.get("type") or "text").lower()
+            name = str(control.get("name") or "").strip()
+            if not name or typ == "file" or name in file_field_names:
+                continue
+            if typ == "radio":
+                group = radio_groups.get(name) or []
+                selected = next((x for x in group if x.get("checked")), None)
+                if selected is not control:
+                    continue
+            gen_fields.append(_control_to_generator_field(control))
+
+        policy = FormPolicy(
+            preserve_hidden_tokens=True,
+            skip_disabled=True,
+            skip_readonly=True,
+            allow_file_values=False,
+            prefer_dom_options=True,
+            include_optional_fields=True,
+        )
+        generated_map = generate_form_values(
+            fields=gen_fields,
+            hints=js_hints,
+            profile="valid",
+            seed_key=seed_key,
+            policy=policy,
+        )
 
     for control in controls:
         if not isinstance(control, dict):
@@ -922,14 +1028,28 @@ def reconstruct_form(
         if typ == "file" or name in file_field_names:
             continue
 
-        # For radio, only submit one selected/first valid member.
         if typ == "radio":
             group = radio_groups.get(name) or []
             selected = next((x for x in group if x.get("checked")), None)
             if selected is not control:
                 continue
 
-        value, reason = _generate_control_value(control)
+        if typ in {"password"} or _is_sensitive_name(name):
+            value, reason = None, "sensitive_field_requires_existing_application_value"
+        elif HAS_FORM_DATA_GENERATOR and name in generated_map:
+            item = generated_map[name]
+            if item.skipped:
+                value, reason = None, item.reason or "skipped_by_policy"
+            elif item.value is None:
+                value, reason = None, item.reason or "unresolved_generated_value"
+            else:
+                raw_val = item.value[0] if isinstance(item.value, list) else item.value
+                value = "" if isinstance(raw_val, bool) else str(raw_val)
+                reason = f"form_data_generator:{item.source}"
+                if _is_csrf_control(control) and value:
+                    reason = "csrf_from_form"
+        else:
+            value, reason = _generate_control_value(control)
 
         if _is_csrf_control(control):
             if value is None:
@@ -943,8 +1063,6 @@ def reconstruct_form(
             elif "required" in _control_attrs(control):
                 unresolved.append({"name": name, "reason": reason})
         elif value is not None:
-            # Multiple controls with the same name are handled conservatively:
-            # keep the first value for normal scalar fields.
             fields.setdefault(name, value)
         elif "required" in _control_attrs(control):
             unresolved.append({"name": name, "reason": reason})
@@ -966,8 +1084,6 @@ def reconstruct_form(
         })
 
     if not csrf_fields:
-        # CSRF is not necessarily named "csrf"; discover hidden security-token
-        # fields conservatively from the form metadata.
         hidden_names = [
             str(c.get("name") or "")
             for c in controls
@@ -980,8 +1096,6 @@ def reconstruct_form(
             if "token" in n.lower() or "security" in n.lower()
         ]
         if csrf_like:
-            # Keep the actual hidden value already captured; mark it as a
-            # security token in evidence without exposing it.
             csrf_fields.extend(csrf_like)
 
     required_unresolved = [
@@ -997,6 +1111,8 @@ def reconstruct_form(
         "form_action": urljoin(page_url, str(form.get("action") or "")),
         "method": form.get("method"),
         "field_count": len(controls),
+        "generator_used": "form_data_generator" if HAS_FORM_DATA_GENERATOR else "builtin_fallback",
+        "js_extractor_used": HAS_JS_EXTRACTOR,
         "file_field_names": sorted(file_field_names),
         "csrf_fields": sorted(set(csrf_fields)),
         "fields": fields,
@@ -1037,6 +1153,8 @@ def make_test_file(tmp: Path, test: Dict[str, Any]) -> Path:
             f"Payload size mismatch: expected {len(payload)}, got {path.stat().st_size}."
         )
     return path
+
+
 def infer_accept(candidate: Dict[str, Any]) -> List[str]:
     values: List[str] = []
     for item in candidate.get("file_inputs") or []:
@@ -1109,6 +1227,7 @@ def upload_one(
     timeout: int,
     tmp: Path,
     prior_results: List[Dict[str, Any]],
+    seed_key: str = "10-007",
 ) -> Dict[str, Any]:
     action_url = str(candidate["action_url"])
     page_url = str(candidate["page_url"])
@@ -1133,7 +1252,12 @@ def upload_one(
     print(f"[FILE] SHA256           : {sha256_bytes(content)}", flush=True)
 
     try:
-        reconstruction = reconstruct_form(session, candidate, timeout)
+        reconstruction = reconstruct_form(
+            session,
+            candidate,
+            timeout,
+            seed_key=f"{seed_key}:{test['id']}",
+        )
     except (requests.RequestException, FormReconstructionError) as exc:
         return {
             "status": "form_reconstruction_error",
@@ -1240,6 +1364,8 @@ def upload_one(
         "post_upload_get_verification": page_verification,
         "interpretation": classify_response(response, test, page_verification),
     }
+
+
 def classify_response(
     response: requests.Response,
     test: Dict[str, Any],
@@ -1303,6 +1429,8 @@ def classify_response(
             "automatically prove secure content validation or a vulnerability."
         ),
     }
+
+
 def summarize(results: List[Dict[str, Any]]) -> Dict[str, int]:
     completed = [x for x in results if x.get("status") == "completed"]
     accepted = [x for x in completed if x.get("accepted_indicator") is True]
@@ -1333,6 +1461,8 @@ def summarize(results: List[Dict[str, Any]]) -> Dict[str, int]:
             1 for x in results if x.get("status") == "human_interaction_not_completed"
         ),
     }
+
+
 def cmd_version(_: argparse.Namespace) -> int:
     print(f"BrebesKab-CSIRT-Tools {SCRIPT_NAME}")
     print(f"Version   : {SCRIPT_VERSION}")
@@ -1341,15 +1471,20 @@ def cmd_version(_: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_init(_: argparse.Namespace) -> int:
+def cmd_init(args: argparse.Namespace) -> int:
     _, project_path, project_id = project_context()
     discovery = load_discovery(project_path)
     target = str((discovery.get("target") or {}).get("url") or "").strip()
     if not target:
         raise ExecutionError("Target URL tidak ditemukan di discovery.yaml.")
 
-    session_data = load_session_data(project_path)
-    session_records = decrypt_session_candidates(session_data, project_id, target)
+    session_data, resolved_session_path = load_session_data(project_path)
+    session_records = decrypt_session_candidates(
+        session_data,
+        project_id,
+        target,
+        session_id=getattr(args, "session_id", None),
+    )
     candidates = usable_candidates(discovery, target)
 
     artifact = {
@@ -1373,12 +1508,20 @@ def cmd_init(_: argparse.Namespace) -> int:
         "sources": {
             "discovery": str(discovery_path(project_path)),
             "discovery_evidence": str(discovery_evidence_path(project_path)),
-            "session": str(session_path(project_path)),
+            "session": str(resolved_session_path),
             "session_records_available": len(session_records),
         },
         "methodology": methodology_definition(),
         "toolchain": {
             "mandatory": ["Python", "requests", "PyYAML"],
+            "optional_integrations": [
+                name
+                for name, flag in (
+                    ("form_data_generator", HAS_FORM_DATA_GENERATOR),
+                    ("js_validation_extractor", HAS_JS_EXTRACTOR),
+                )
+                if flag
+            ],
             "external_scanners": [],
             "not_required": [
                 "Nmap", "ffuf", "Gobuster", "Nuclei", "sqlmap",
@@ -1417,7 +1560,7 @@ def cmd_init(_: argparse.Namespace) -> int:
         },
         "notes": [
             "Endpoint/candidate discovery is performed only by 10-001 discovery.py.",
-            "Authentication is reused from 07-authentication/session/session.yaml.",
+            "Authentication is reused from the active project session artifact (Phase 06 preferred, Phase 07 fallback).",
             "Only same-origin candidates with a known file field are executed.",
             "The target form is fetched immediately before each multipart POST.",
             "CSRF/security tokens are taken from the live form and redacted from evidence.",
@@ -1438,10 +1581,15 @@ def cmd_init(_: argparse.Namespace) -> int:
     print(f"[PASS] Target               : {target}")
     print(f"[PASS] Discovery candidates : {len(discovery.get('candidates') or [])}")
     print(f"[PASS] Upload candidates    : {len(candidates)}")
+    print(f"[PASS] Session path         : {resolved_session_path}")
     print(f"[PASS] Session records      : {len(session_records)}")
     print(f"[PASS] Test matrix          : {len(TEST_MATRIX)}")
+    print(f"[PASS] Form generator       : {HAS_FORM_DATA_GENERATOR}")
+    print(f"[PASS] JS extractor         : {HAS_JS_EXTRACTOR}")
     print(f"[PASS] Artifact             : {artifact_path(project_path)}")
     return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     _, project_path, project_id = project_context()
     discovery = load_discovery(project_path)
@@ -1449,8 +1597,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not target:
         raise ExecutionError("Target URL tidak ditemukan.")
 
-    session_data = load_session_data(project_path)
-    session_records = decrypt_session_candidates(session_data, project_id, target)
+    session_data, resolved_session_path = load_session_data(project_path)
+    session_records = decrypt_session_candidates(
+        session_data,
+        project_id,
+        target,
+        session_id=args.session_id,
+    )
     candidates = usable_candidates(discovery, target)
 
     if args.candidate:
@@ -1485,6 +1638,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     print(f"[INFO] Project     : {project_id}")
     print(f"[INFO] Target      : {target}")
+    print(f"[INFO] Session     : {resolved_session_path}")
     print(f"[INFO] Candidates  : {len(candidates)}")
     print(f"[INFO] Test cases  : {len(selected_tests)}")
     print("[INFO] Each test varies filename/MIME/content in a controlled benign combination.")
@@ -1518,6 +1672,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     args.timeout,
                     tmp,
                     candidate_items,
+                    seed_key=f"{project_id}:c{cidx}",
                 )
 
                 item["candidate_index"] = cidx
@@ -1579,7 +1734,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "sources": {
             "discovery": str(discovery_path(project_path)),
             "discovery_evidence": str(discovery_evidence_path(project_path)),
-            "session": str(session_path(project_path)),
+            "session": str(resolved_session_path),
         },
         "methodology": {
             **methodology_definition(),
@@ -1642,12 +1797,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"[PASS] Artifact                   : {artifact_path(project_path)}")
     print(f"[PASS] Evidence                   : {evidence_path(project_path)}")
     return 0
+
+
 def _browser_session_records(
     session_data: Dict[str, Any],
     project_id: str,
     target_url: str,
+    session_id: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    return decrypt_session_candidates(session_data, project_id, target_url)
+    return decrypt_session_candidates(
+        session_data,
+        project_id,
+        target_url,
+        session_id=session_id,
+    )
 
 
 def _browser_add_session(context: Any, records: List[Dict[str, str]], target_url: str) -> None:
@@ -1748,7 +1911,6 @@ def _browser_form_locator(page: Any, candidate: Dict[str, Any]) -> Any:
     raise FormReconstructionError("Form target tidak ditemukan oleh browser.")
 
 
-
 def _browser_control_context(control: Any) -> Dict[str, str]:
     """Collect DOM context used for generic field classification."""
     try:
@@ -1815,13 +1977,7 @@ def _browser_geo_map_signal(form: Any) -> bool:
 
 
 def _browser_geo_candidates(form: Any) -> Dict[str, Any]:
-    """
-    Generic Geo Position detector.
-
-    It does not depend on the user telling the tool which fields are geo
-    coordinates. It uses DOM semantics, labels, constraints, field pairing,
-    and map presence. Only high-confidence pairs are auto-filled.
-    """
+    """Generic Geo Position detector for browser form auto-fill."""
     controls = form.locator("input, textarea, select")
     items: List[Dict[str, Any]] = []
 
@@ -1994,10 +2150,7 @@ def _browser_fill_dom_value(control: Any, value: str) -> None:
 
 
 def _browser_fill_safe_form(form: Any, candidate: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Existing browser form reconstruction plus generic Geo Position detection.
-    The requests-based run() path is untouched.
-    """
+    """Browser form reconstruction plus generic Geo Position detection."""
     controls = form.locator("input, textarea, select")
     count = controls.count()
     csrf_fields: List[str] = []
@@ -2185,10 +2338,7 @@ def _browser_fill_safe_form(form: Any, candidate: Dict[str, Any]) -> Dict[str, A
 
 
 def _browser_extract_candidate_links(page: Any, filename: str, target_url: str) -> List[str]:
-    """
-    Extract only same-origin links/URLs that the application itself exposes
-    after upload and that mention the controlled filename. No path guessing.
-    """
+    """Extract only same-origin links/URLs disclosed by the app after upload."""
     urls: List[str] = []
     try:
         anchors = page.locator("a")
@@ -2204,7 +2354,6 @@ def _browser_extract_candidate_links(page: Any, filename: str, target_url: str) 
     except Exception:
         pass
 
-    # Also inspect src/href attributes from common rendered elements.
     for selector, attr in (("img", "src"), ("iframe", "src"), ("source", "src"), ("a", "href")):
         try:
             nodes = page.locator(selector)
@@ -2224,10 +2373,7 @@ def _browser_extract_candidate_links(page: Any, filename: str, target_url: str) 
 
 
 def _browser_fetch_marker(context: Any, url: str, marker: str, timeout: int) -> Dict[str, Any]:
-    """
-    GET only an application-disclosed same-origin URL. Compare the benign
-    marker; never execute the response as code.
-    """
+    """GET only an application-disclosed same-origin URL and check marker."""
     try:
         response = context.request.get(url, timeout=timeout * 1000, fail_on_status_code=False)
         body = response.body()
@@ -2268,8 +2414,7 @@ def _browser_upload_one(
     if not same_origin(page_url, target_url) or not same_origin(action_url, target_url):
         return {"status": "skipped", "reason": "candidate_not_same_origin"}
 
-    import tempfile as _tempfile
-    with _tempfile.TemporaryDirectory(prefix="brebes-browser-validation-") as td:
+    with tempfile.TemporaryDirectory(prefix="brebes-browser-validation-") as td:
         tmp = Path(td)
         path = make_test_file(tmp, test)
         content = path.read_bytes()
@@ -2436,6 +2581,8 @@ def _browser_upload_one(
                 "enforcement requires manual review."
             ),
         }
+
+
 def cmd_browser_run(args: argparse.Namespace) -> int:
     try:
         from playwright.sync_api import sync_playwright
@@ -2451,8 +2598,13 @@ def cmd_browser_run(args: argparse.Namespace) -> int:
     if not target:
         raise ExecutionError("Target URL tidak ditemukan.")
 
-    session_data = load_session_data(project_path)
-    session_records = _browser_session_records(session_data, project_id, target)
+    session_data, resolved_session_path = load_session_data(project_path)
+    session_records = _browser_session_records(
+        session_data,
+        project_id,
+        target,
+        session_id=args.session_id,
+    )
     candidates = usable_candidates(discovery, target)
 
     if args.candidate:
@@ -2482,9 +2634,11 @@ def cmd_browser_run(args: argparse.Namespace) -> int:
             )
 
     print("[INFO] Browser simulator : Playwright Chromium", flush=True)
-    print(f"[INFO] Headed             : {not args.headless}", flush=True)
-    print(f"[INFO] Candidates         : {len(candidates)}", flush=True)
-    print(f"[INFO] Tests              : {len(selected_tests)}", flush=True)
+    print(f"[INFO] Project           : {project_id}", flush=True)
+    print(f"[INFO] Session           : {resolved_session_path}", flush=True)
+    print(f"[INFO] Headed            : {not args.headless}", flush=True)
+    print(f"[INFO] Candidates        : {len(candidates)}", flush=True)
+    print(f"[INFO] Tests             : {len(selected_tests)}", flush=True)
     print("[INFO] Uploaded files will NOT be executed.", flush=True)
 
     all_results: List[Dict[str, Any]] = []
@@ -2614,7 +2768,7 @@ def cmd_browser_run(args: argparse.Namespace) -> int:
         "sources": {
             "discovery": str(discovery_path(project_path)),
             "discovery_evidence": str(discovery_evidence_path(project_path)),
-            "session": str(session_path(project_path)),
+            "session": str(resolved_session_path),
         },
         "methodology": methodology_definition("browser-simulator"),
         "results": {
@@ -2633,7 +2787,7 @@ def cmd_browser_run(args: argparse.Namespace) -> int:
         ],
         "results_detail": all_results,
         "notes": [
-            "Browser simulator reuses the authenticated session from 07-authentication/session/session.yaml.",
+            "Browser simulator reuses the active project session artifact (Phase 06 preferred, Phase 07 fallback).",
             "The live form is reconstructed in Chromium before each multipart upload.",
             "CSRF/security tokens are taken from the live DOM and redacted from evidence.",
             "Geo position fields are auto-detected using the same browser form flow when present.",
@@ -2673,6 +2827,8 @@ def cmd_browser_run(args: argparse.Namespace) -> int:
     print(f"[PASS] Artifact                   : {artifact_path(project_path)}")
     print(f"[PASS] Evidence                   : {evidence_path(project_path)}")
     return 0
+
+
 def cmd_show(_: argparse.Namespace) -> int:
     _, project_path, _ = project_context()
     path = artifact_path(project_path)
@@ -2695,6 +2851,8 @@ def cmd_show(_: argparse.Namespace) -> int:
     print(f"Executed  : {results.get('executed_files', 0)}")
     print(f"Artifact  : {path}")
     return 0
+
+
 def cmd_status(_: argparse.Namespace) -> int:
     return cmd_show(_)
 
@@ -2798,6 +2956,8 @@ def cmd_verify(_: argparse.Namespace) -> int:
     print("[PASS] Automatic findings      : 0")
     print("[PASS] Encoding                : UTF-8 tanpa BOM")
     return 0
+
+
 def cmd_remove(_: argparse.Namespace) -> int:
     _, project_path, _ = project_context()
     directory = validation_dir(project_path)
@@ -2811,6 +2971,8 @@ def cmd_remove(_: argparse.Namespace) -> int:
     print("[PASS] Artifact File Upload validation artifact dihapus.")
     print(f"[PASS] Directory: {directory}")
     return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="BrebesKab-CSIRT-Tools File Upload Content Validation (10-007)"
@@ -2821,6 +2983,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_version)
 
     p = sub.add_parser("init")
+    p.add_argument("--session-id", default=None)
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("run")
@@ -2834,6 +2997,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tests",
         help="Comma-separated content test IDs, e.g. valid-jpeg,jpg-text,jpg-php,txt-jpeg",
     )
+    p.add_argument("--session-id", default=None)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p.set_defaults(func=cmd_run)
 
@@ -2851,6 +3015,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tests",
         help="Comma-separated content test IDs, e.g. valid-jpeg,jpg-text,jpg-php,txt-jpeg",
     )
+    p.add_argument("--session-id", default=None)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p.add_argument(
         "--headed",
@@ -2877,6 +3042,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_remove)
 
     return parser
+
 
 def main() -> int:
     parser = build_parser()

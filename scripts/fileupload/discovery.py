@@ -25,13 +25,12 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import (
-    parse_qsl,
     urljoin,
     urlparse,
     urlunparse,
@@ -52,7 +51,7 @@ except ImportError as exc:
 
 
 SCRIPT_NAME = "discovery.py"
-SCRIPT_VERSION = "1.1.1"
+SCRIPT_VERSION = "1.1.2"
 CHECKLIST_ID = "10-001"
 CHECKLIST_NAME = "File Upload Discovery"
 PHASE_NAME = "10 File Upload"
@@ -67,6 +66,8 @@ DEFAULT_BROWSER_WAIT = 3
 DEFAULT_HIDDEN_ENDPOINT_LIMIT = 60
 DEFAULT_HIDDEN_ENDPOINT_TIMEOUT = 10
 BODY_SAMPLE_LIMIT = 12000
+
+VALID_SESSION_STATES = {"completed", "active", "valid", "success"}
 
 USER_AGENT = "BrebesKab-CSIRT-Tools/10-001-file-upload-discovery"
 
@@ -84,29 +85,8 @@ ATTR_RE = re.compile(
     re.I | re.S | re.X,
 )
 
-ACTION_RE = re.compile(
-    r"""\baction\s*=\s*["']([^"']*)["']""",
-    re.I,
-)
-
 ENCTYPE_RE = re.compile(
     r"""\benctype\s*=\s*["']([^"']*)["']""",
-    re.I,
-)
-
-METHOD_RE = re.compile(
-    r"""\bmethod\s*=\s*["']([^"']*)["']""",
-    re.I,
-)
-
-INPUT_FILE_NAME_RE = re.compile(
-    r"""<input\b[^>]*\btype\s*=\s*["']?file["']?[^>]*\bname\s*=\s*
-        ["']([^"']+)["']""",
-    re.I | re.S | re.X,
-)
-
-NAME_RE = re.compile(
-    r"""\bname\s*=\s*["']([^"']+)["']""",
     re.I,
 )
 
@@ -150,12 +130,12 @@ COMMON_UPLOAD_PATH_RE = re.compile(
 JS_UPLOAD_ENDPOINT_RE = re.compile(
     r"""(?ix)
     (?:
-        (?:fetch|axios\\.(?:post|put|patch)|\\$\\.(?:post|ajax)|XMLHttpRequest)
-        [^\\n]{0,500}?
+        (?:fetch|axios\.(?:post|put|patch)|\$\.(?:post|ajax)|XMLHttpRequest)
+        [^\n]{0,500}?
         (?:['"])(/[^'"]{1,300}(?:upload|file|attachment|document|media|import)[^'"]*)['"]
     |
         (?:['"])(/[^'"]{1,300}(?:upload|file|attachment|document|media|import)[^'"]*)['"]
-        [^\\n]{0,500}?
+        [^\n]{0,500}?
         (?:fetch|axios|XMLHttpRequest)
     )""",
     re.I | re.S,
@@ -163,8 +143,8 @@ JS_UPLOAD_ENDPOINT_RE = re.compile(
 
 JS_UPLOAD_KEYWORD_RE = re.compile(
     r"""(?ix)
-    (?:upload|fileupload|file_upload|attachment|document|dokumen|
-       lampiran|berkas|import|impor|multipart|FormData)
+    (?:upload|fileupload|file_upload|attachment|document|dokumen|
+       lampiran|berkas|import|impor|multipart|FormData)
     """
 )
 
@@ -228,6 +208,11 @@ def save_json(path: Path, data: Any) -> None:
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
+
+
+def load_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8-sig") as fh:
+        return json.load(fh)
 
 
 def sha256_text(value: str) -> str:
@@ -302,20 +287,19 @@ def project_root() -> Path:
     return Path(get_active_project_path()).resolve()
 
 
-def project_id_from_active(active: Dict[str, Any]) -> str:
-    try:
-        return str(active_context().project_id)
-    except Exception:
-        for key in ("project_id", "id", "project"):
-            value = active.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        raise ValueError("project_id tidak ditemukan di active project context.")
+def project_id_from_active(active: Dict[str, Any], ctx: Optional[Any] = None) -> str:
+    context_obj = ctx if ctx is not None else active_context()
+    ctx_pid = str(getattr(context_obj, "project_id", "") or "").strip()
+    if ctx_pid:
+        return ctx_pid
+    for key in ("project_id", "id", "project"):
+        value = active.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    raise ValueError("project_id tidak ditemukan di active project context.")
 
 
 def project_path_from_active(active: Dict[str, Any]) -> Path:
-    # active-project.yaml is authoritative for project identity; the
-    # canonical context API resolves the corresponding project directory.
     configured = active.get("project_path")
     if isinstance(configured, str) and configured.strip():
         candidate = Path(configured.strip())
@@ -337,10 +321,8 @@ def evidence_path(project_path: Path) -> Path:
     return artifact_dir(project_path) / "evidence" / "discovery-evidence.json"
 
 
-def load_scope(project_path: Path) -> Dict[str, Any]:
+def load_scope(project_path: Path, active_project_id: str = "") -> Dict[str, Any]:
     data = load_yaml(project_path / "01-preparation" / "scope" / "scope.yaml")
-    active = active_context()
-    active_project_id = str(getattr(active, "project_id", "") or "").strip()
     scope_project_id = str(data.get("project_id", "")).strip()
     if active_project_id and scope_project_id and scope_project_id != active_project_id:
         raise ValueError(
@@ -352,8 +334,20 @@ def load_scope(project_path: Path) -> Dict[str, Any]:
 
 def load_session(project_path: Path) -> Dict[str, Any]:
     return load_yaml(
-        project_path / "07-authentication" / "session" / "session.yaml"
+        project_path / "06-authentication" / "session" / "session.yaml"
     )
+
+
+def _extract_session_records(session_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not isinstance(session_data, dict):
+        return []
+    records = session_data.get("sessions")
+    if isinstance(records, list):
+        return [r for r in records if isinstance(r, dict)]
+    nested = session_data.get("session")
+    if isinstance(nested, dict) and isinstance(nested.get("sessions"), list):
+        return [r for r in nested["sessions"] if isinstance(r, dict)]
+    return []
 
 
 def session_source_ok(session: Dict[str, Any]) -> bool:
@@ -361,32 +355,33 @@ def session_source_ok(session: Dict[str, Any]) -> bool:
         return False
 
     status = session.get("status")
-    if isinstance(status, str) and status.lower() in {"completed", "active", "valid"}:
+    if isinstance(status, str) and status.strip().lower() in VALID_SESSION_STATES:
         return True
 
-    if isinstance(session.get("session"), dict):
-        nested = session["session"]
+    nested = session.get("session")
+    if isinstance(nested, dict):
         nested_status = nested.get("status")
-        if isinstance(nested_status, str) and nested_status.lower() in {
-            "completed",
-            "active",
-            "valid",
-        }:
+        if isinstance(nested_status, str) and nested_status.strip().lower() in VALID_SESSION_STATES:
             return True
 
-    # Existing toolkit session artifacts may use source_status rather than
-    # a top-level status. Do not inspect or persist plaintext credentials.
     source_status = session.get("source_status")
     if isinstance(source_status, dict):
-        value = source_status.get("status") or source_status.get("session")
-        if isinstance(value, str) and value.lower() in {
-            "completed",
-            "active",
-            "valid",
-        }:
+        for key in ("status", "session"):
+            value = source_status.get(key)
+            if isinstance(value, str) and value.strip().lower() in VALID_SESSION_STATES:
+                return True
+
+    # Fallback only if at least one session record indicates a successful/active
+    # session with encrypted credential material.
+    for record in _extract_session_records(session):
+        outcome = str(record.get("authentication_outcome") or record.get("outcome") or "").upper()
+        rec_status = str(record.get("status") or "").lower()
+        auth = record.get("authentication")
+        has_encrypted = isinstance(auth, dict) and bool(str(auth.get("value_encrypted") or "").strip())
+        if has_encrypted and (outcome == "SUCCESS" or rec_status in VALID_SESSION_STATES):
             return True
 
-    return True
+    return False
 
 
 def scope_target(scope: Dict[str, Any]) -> Dict[str, Any]:
@@ -396,14 +391,24 @@ def scope_target(scope: Dict[str, Any]) -> Dict[str, Any]:
     in_scope = scope_block.get("in_scope")
     if not isinstance(in_scope, list) or not in_scope:
         raise ValueError("scope.yaml: scope.in_scope tidak tersedia.")
+
     for item in in_scope:
+        if isinstance(item, str) and item.strip():
+            raw = item.strip()
+            if "://" in raw:
+                return {"url": raw}
+            return {"type": "domain", "value": raw}
         if not isinstance(item, dict):
             continue
-        if str(item.get("type", "")).strip().lower() == "domain" and str(item.get("value", "")).strip():
+        item_type = str(item.get("type", "")).strip().lower()
+        if item_type in {"domain", "host", "hostname", "fqdn"} and str(item.get("value", "")).strip():
             return item
-        for key in ("hostname", "domain", "host", "url", "target"):
+        if item_type in {"url", "target"} and str(item.get("value", "")).strip():
+            return {"url": str(item.get("value", "")).strip()}
+        for key in ("hostname", "domain", "host", "url", "target", "value"):
             if str(item.get(key, "")).strip():
                 return item
+
     raise ValueError("scope.in_scope tidak memiliki target domain/hostname.")
 
 
@@ -663,7 +668,7 @@ def discover_js_upload_signals(body: str, page_url: str) -> List[Dict[str, Any]]
         for match in keyword_matches:
             start = max(0, match.start() - 160)
             end = min(len(body), match.end() + 160)
-            context = re.sub(r"\\s+", " ", body[start:end]).strip()
+            context = re.sub(r"\s+", " ", body[start:end]).strip()
             context_sha = sha256_text(context)
             key = (page_url, match.group(0).lower(), context_sha)
             if key in seen:
@@ -690,21 +695,22 @@ def authenticated_response_state(snapshot: Dict[str, Any]) -> Dict[str, Any]:
 
     response = snapshot.get("response", {})
     status = int(response.get("status", 0) or 0)
-    location = str(response.get("headers", {}).get("Location", "") or "")
+    headers = response.get("headers", {}) or {}
+    location = str(headers.get("Location") or headers.get("location") or "")
     body = str(snapshot.get("_body", "") or "")
 
     login_markers = re.search(
-        r"""(?ix)(?:\\blogin\\b|\\bsign[ -]?in\\b|\\busername\\b.*\\bpassword\\b)""",
+        r"""(?ix)(?:\blogin\b|\bsign[ -]?in\b|\busername\b.*\bpassword\b)""",
         body,
     )
     login_redirect = bool(re.search(r"""(?ix)/(?:login|signin|sign-in)(?:[/?#]|$)""", location))
     authenticated_markers = bool(
-        re.search(r"""(?ix)(?:\\blogout\\b|\\bsign[ -]?out\\b|\\bdashboard\\b|\\bprofile\\b)""", body)
+        re.search(r"""(?ix)(?:\blogout\b|\bsign[ -]?out\b|\bdashboard\b|\bprofile\b)""", body)
     )
 
     if status in {401, 403}:
         return {"authenticated": False, "reason": f"http_{status}"}
-    if login_redirect or login_markers and not authenticated_markers:
+    if login_redirect or (login_markers and not authenticated_markers):
         return {"authenticated": False, "reason": "login_state_detected"}
     if authenticated_markers:
         return {"authenticated": True, "reason": "authenticated_marker"}
@@ -717,7 +723,7 @@ def progress(message: str, *_: Any) -> None:
 
 
 def progress_step(number: int, total: int, title: str) -> None:
-    print(f"\\n[STEP {number}/{total}] {title}", flush=True)
+    print(f"\n[STEP {number}/{total}] {title}", flush=True)
 
 
 def progress_counter(prefix: str, current: int, total: int, every: int = 10) -> None:
@@ -735,31 +741,68 @@ def browser_dependency():
         return None
 
 
-def apply_browser_session(context: Any, session_data: Dict[str, Any], target_url: str) -> int:
+def _filter_session_records_by_id(
+    records: List[Dict[str, Any]],
+    session_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    wanted = str(session_id or "").strip()
+    if not wanted:
+        return records
+    matched: List[Dict[str, Any]] = []
+    for record in records:
+        candidates = (
+            record.get("session_id"),
+            record.get("id"),
+            record.get("session"),
+        )
+        if any(str(val or "").strip() == wanted for val in candidates):
+            matched.append(record)
+    return matched
+
+
+def _record_matches_target_host(record: Dict[str, Any], target_host: str) -> bool:
+    target = record.get("target")
+    record_url = str(target.get("url") or "").strip() if isinstance(target, dict) else ""
+    if not record_url:
+        return True
+    record_host = (urlparse(record_url).hostname or "").lower()
+    return not record_host or record_host == target_host
+
+
+def apply_browser_session(
+    context: Any,
+    session_data: Dict[str, Any],
+    target_url: str,
+    project_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> int:
     """Apply encrypted session values to a Playwright browser context in memory."""
-    records = session_data.get("sessions")
-    if not isinstance(records, list):
+    records = _filter_session_records_by_id(
+        _extract_session_records(session_data),
+        session_id=session_id,
+    )
+    if not records:
         return 0
 
-    target_host = (urlparse(target_url).hostname or "").lower()
+    resolved_project_id = project_id or str(active_context().project_id)
+    parsed_target = urlparse(target_url)
+    target_host = (parsed_target.hostname or "").lower()
+    is_https = parsed_target.scheme.lower() == "https"
+
     applied = 0
+    decrypt_errors = 0
+    extra_headers: Dict[str, str] = {}
+    cookies_to_add: List[Dict[str, Any]] = []
 
     for record in records:
-        if not isinstance(record, dict):
-            continue
         outcome = str(record.get("authentication_outcome") or record.get("outcome") or "").upper()
         status = str(record.get("status") or "").lower()
         if outcome and outcome != "SUCCESS":
             continue
-        if status and status not in {"completed", "active", "valid", "success"}:
+        if status and status not in VALID_SESSION_STATES:
             continue
-
-        target = record.get("target")
-        record_url = str(target.get("url") or "").strip() if isinstance(target, dict) else ""
-        if record_url:
-            record_host = (urlparse(record_url).hostname or "").lower()
-            if record_host and record_host != target_host:
-                continue
+        if not _record_matches_target_host(record, target_host):
+            continue
 
         auth = record.get("authentication")
         if not isinstance(auth, dict):
@@ -769,8 +812,9 @@ def apply_browser_session(context: Any, session_data: Dict[str, Any], target_url
             continue
 
         try:
-            value = decrypt(encrypted, project_id=active_context().project_id)
+            value = decrypt(encrypted, project_id=resolved_project_id)
         except Exception:
+            decrypt_errors += 1
             continue
 
         try:
@@ -781,23 +825,36 @@ def apply_browser_session(context: Any, session_data: Dict[str, Any], target_url
                     continue
                 domain = str(auth.get("domain") or "").strip()
                 path = str(auth.get("path") or "/").strip() or "/"
-                cookie = {
+                cookie: Dict[str, Any] = {
                     "name": name,
                     "value": value,
                     "path": path,
                 }
                 if domain:
                     cookie["domain"] = domain
-                context.add_cookies([cookie])
+                else:
+                    cookie["url"] = target_url
+                if is_https:
+                    cookie["secure"] = True
+                cookies_to_add.append(cookie)
+                applied += 1
             else:
-                # Browser header injection is intentionally not persisted.
-                # Use extra_http_headers only at the browser-context level.
-                header_name = str(auth.get("header_name") or "Authorization").strip()
-                if header_name:
-                    context.set_extra_http_headers({header_name: value})
-            applied += 1
+                header_name = str(auth.get("header_name") or "Authorization").strip() or "Authorization"
+                extra_headers[header_name] = value
+                applied += 1
         finally:
             value = None
+
+    if cookies_to_add:
+        context.add_cookies(cookies_to_add)
+    if extra_headers:
+        context.set_extra_http_headers(extra_headers)
+
+    if applied == 0 and decrypt_errors > 0:
+        raise ValueError(
+            f"Gagal mendekripsi {decrypt_errors} kredensial browser session "
+            f"untuk project_id={resolved_project_id}."
+        )
 
     return applied
 
@@ -809,6 +866,8 @@ def browser_discovery(
     max_candidates: int,
     wait_seconds: int,
     progress_callback: Optional[Any] = None,
+    project_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Authenticated browser-assisted GET discovery; no upload actions."""
     sync_playwright = browser_dependency()
@@ -838,7 +897,13 @@ def browser_discovery(
             user_agent=USER_AGENT,
             ignore_https_errors=False,
         )
-        applied = apply_browser_session(context, session_data, target_url)
+        applied = apply_browser_session(
+            context,
+            session_data,
+            target_url,
+            project_id=project_id,
+            session_id=session_id,
+        )
         if progress_callback:
             progress_callback(f"Authenticated browser session applied: {applied} credential material(s) in memory.")
         if not applied:
@@ -865,8 +930,6 @@ def browser_discovery(
                 ctype = str(response.headers.get("content-type", "")).lower()
                 if "javascript" not in ctype and "html" not in ctype:
                     return
-                # Only record URL/method/status; never persist response bodies from
-                # network resources here.
                 if UPLOAD_URL_RE.search(url):
                     js_signals.append({
                         "url": url,
@@ -1068,9 +1131,7 @@ def request_snapshot(
         }
 
 
-def candidate_score(
-    surface: Dict[str, Any],
-) -> int:
+def candidate_score(surface: Dict[str, Any]) -> int:
     score = 0
     signals = set(surface.get("signals", []))
 
@@ -1169,7 +1230,7 @@ def build_artifact(
             "active_project": ".runtime/active-project.yaml",
             "project_path_source": "active-project.yaml:project_path",
             "scope_source": "01-preparation/scope/scope.yaml",
-            "session_source": "07-authentication/session/session.yaml",
+            "session_source": "06-authentication/session/session.yaml",
         },
         "toolchain": {
             "mandatory": [
@@ -1242,19 +1303,18 @@ def cmd_version(_: argparse.Namespace) -> int:
 
 
 def get_project_context() -> Tuple[str, Path, Dict[str, Any], Dict[str, Any], str]:
-    # Read .runtime/active-project.yaml first.  It identifies the active
-    # project; the project_path field is used as the artifact root.
     active = load_yaml(active_project_file())
-    project_id = project_id_from_active(active)
+    ctx = active_context()
+    project_id = project_id_from_active(active, ctx=ctx)
     project_path = project_path_from_active(active)
-    scope = load_scope(project_path)
+    scope = load_scope(project_path, active_project_id=project_id)
     session = load_session(project_path)
     target_url = determine_target(scope, active)
     return project_id, project_path, scope, session, target_url
 
 
 def cmd_init(_: argparse.Namespace) -> int:
-    project_id, project_path, scope, session, target_url = get_project_context()
+    project_id, project_path, _, session, target_url = get_project_context()
 
     if not session_source_ok(session):
         raise ValueError("Session artifact tidak valid atau belum siap.")
@@ -1317,13 +1377,113 @@ def cmd_init(_: argparse.Namespace) -> int:
     return 0
 
 
+def apply_authenticated_session(
+    session: requests.Session,
+    session_data: Dict[str, Any],
+    target_url: str,
+    project_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> bool:
+    """Apply all matching successful encrypted session credentials in memory.
+
+    The session artifact may contain cookies, authorization headers, or both.
+    Decrypted credential material is never printed or persisted.
+    """
+    records = _filter_session_records_by_id(
+        _extract_session_records(session_data),
+        session_id=session_id,
+    )
+    if not records:
+        return False
+
+    resolved_project_id = project_id or str(active_context().project_id)
+    target_host = (urlparse(target_url).hostname or "").lower()
+    applied_count = 0
+    decrypt_errors = 0
+
+    for record in records:
+        outcome = str(
+            record.get("authentication_outcome")
+            or record.get("outcome")
+            or ""
+        ).upper()
+        status = str(record.get("status") or "").lower()
+
+        if outcome and outcome != "SUCCESS":
+            continue
+        if status and status not in VALID_SESSION_STATES:
+            continue
+        if not _record_matches_target_host(record, target_host):
+            continue
+
+        auth = record.get("authentication")
+        if not isinstance(auth, dict):
+            continue
+
+        encrypted = str(auth.get("value_encrypted") or "").strip()
+        if not encrypted:
+            continue
+
+        try:
+            value = decrypt(
+                encrypted,
+                project_id=resolved_project_id,
+            )
+        except Exception:
+            decrypt_errors += 1
+            continue
+
+        auth_type = str(auth.get("type") or "cookie").strip().lower()
+
+        try:
+            if auth_type == "cookie":
+                name = str(auth.get("name") or "").strip()
+                if not name:
+                    continue
+
+                domain = str(auth.get("domain") or "").strip() or None
+                path = str(auth.get("path") or "/").strip() or "/"
+
+                if domain:
+                    session.cookies.set(
+                        name,
+                        value,
+                        domain=domain.lstrip(".") if domain.startswith(".") else domain,
+                        path=path,
+                    )
+                else:
+                    session.cookies.set(name, value, path=path)
+                applied_count += 1
+            else:
+                header_name = (
+                    str(auth.get("header_name") or "Authorization").strip()
+                    or "Authorization"
+                )
+                session.headers[header_name] = value
+                applied_count += 1
+        finally:
+            value = None
+
+    if applied_count == 0 and decrypt_errors > 0:
+        raise ValueError(
+            f"Gagal mendekripsi {decrypt_errors} kredensial sesi untuk "
+            f"project_id={resolved_project_id}."
+        )
+
+    return applied_count > 0
+
+
 def cmd_crawl(args: argparse.Namespace) -> int:
-    project_id, project_path, scope, session_data, target_url = get_project_context()
+    project_id, project_path, _, session_data, target_url = get_project_context()
+
+    session_id = str(getattr(args, "session_id", "") or "").strip() or None
 
     print("[INFO] File Upload Discovery crawl dimulai...", flush=True)
     print(f"[INFO] Project : {project_id}", flush=True)
     print(f"[INFO] Target  : {target_url}", flush=True)
-    print(f"[INFO] Mode    : authenticated GET-only discovery", flush=True)
+    if session_id:
+        print(f"[INFO] Session : {session_id}", flush=True)
+    print("[INFO] Mode    : authenticated GET-only discovery", flush=True)
     if args.browser:
         print("[INFO] Browser : enabled (Chromium headless)", flush=True)
     else:
@@ -1340,9 +1500,16 @@ def cmd_crawl(args: argparse.Namespace) -> int:
         }
     )
 
-    if not apply_authenticated_session(session, session_data, target_url):
+    if not apply_authenticated_session(
+        session,
+        session_data,
+        target_url,
+        project_id=project_id,
+        session_id=session_id,
+    ):
+        detail = f" dengan session_id={session_id}" if session_id else ""
         raise ValueError(
-            "Session artifact tidak memiliki sesi SUCCESS yang dapat digunakan "
+            f"Session artifact tidak memiliki sesi SUCCESS yang dapat digunakan{detail} "
             "untuk target aktif."
         )
 
@@ -1376,9 +1543,10 @@ def cmd_crawl(args: argparse.Namespace) -> int:
             continue
 
         visited.add(current_url)
-        progress_counter("HTTP pages", len(visited), max_links if max_links else 0, every=10) if max_links else (
-            progress(f"HTTP pages: {len(visited)}") if len(visited) == 1 or len(visited) % 10 == 0 else None
-        )
+        if max_links:
+            progress_counter("HTTP pages", len(visited), max_links, every=10)
+        elif len(visited) == 1 or len(visited) % 10 == 0:
+            progress(f"HTTP pages: {len(visited)}")
 
         if max_links and len(visited) > max_links:
             break
@@ -1454,8 +1622,6 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     progress_step(2, 4, "Bounded GET-only hidden endpoint discovery")
     progress(f"Checking up to {min(len(HIDDEN_UPLOAD_ENDPOINTS), max(0, args.hidden_limit))} candidate endpoint(s).")
 
-    # Preserve existing HTTP discovery and add optional bounded GET endpoint
-    # discovery. This never sends an upload request.
     hidden_endpoints = hidden_endpoint_discovery(
         session,
         target_url,
@@ -1485,6 +1651,8 @@ def cmd_crawl(args: argparse.Namespace) -> int:
             max_candidates=min(max_candidates, args.browser_max_pages),
             wait_seconds=args.browser_wait,
             progress_callback=lambda message, counter=False: progress(message),
+            project_id=project_id,
+            session_id=session_id,
         )
         forms.extend(browser_result.get("forms", []))
         javascript_signals.extend(browser_result.get("js_upload_signals", []))
@@ -1494,7 +1662,6 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     progress_step(4, 4, "Menyusun kandidat dan evidence")
     progress("De-duplicating discovery signals and building discovery-only candidates.")
 
-    # De-duplicate all signals deterministically.
     forms = dedupe_dicts(
         forms,
         keys=("page_url", "action_url", "form_sha256"),
@@ -1529,7 +1696,6 @@ def cmd_crawl(args: argparse.Namespace) -> int:
         if form.get("same_origin_action")
     ]
 
-    # Add JS/API/hidden endpoint candidates as discovery-only records.
     for signal in javascript_signals:
         url = signal.get("url")
         if not url or not same_origin(url, target_url):
@@ -1686,99 +1852,6 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     print(f"[PASS] Evidence              : {evidence_path(project_path)}")
     return 0
 
-def apply_authenticated_session(
-    session: requests.Session,
-    session_data: Dict[str, Any],
-    target_url: str,
-) -> bool:
-    """Apply the canonical successful encrypted session in memory.
-
-    The session artifact may contain either a cookie or an authorization
-    header.  Decrypted credential material is never printed or persisted.
-    """
-    records = session_data.get("sessions")
-    if not isinstance(records, list):
-        return False
-
-    target_host = (urlparse(target_url).hostname or "").lower()
-
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-
-        outcome = str(
-            record.get("authentication_outcome")
-            or record.get("outcome")
-            or ""
-        ).upper()
-        status = str(record.get("status") or "").lower()
-
-        if outcome and outcome != "SUCCESS":
-            continue
-        if status and status not in {"completed", "active", "valid", "success"}:
-            continue
-
-        target = record.get("target")
-        record_url = (
-            str(target.get("url") or "").strip()
-            if isinstance(target, dict)
-            else ""
-        )
-        if record_url:
-            record_host = (urlparse(record_url).hostname or "").lower()
-            if record_host and record_host != target_host:
-                continue
-
-        auth = record.get("authentication")
-        if not isinstance(auth, dict):
-            continue
-
-        encrypted = str(auth.get("value_encrypted") or "").strip()
-        if not encrypted:
-            continue
-
-        try:
-            value = decrypt(
-                encrypted,
-                project_id=active_context().project_id,
-            )
-        except Exception:
-            continue
-
-        auth_type = str(auth.get("type") or "cookie").strip().lower()
-
-        try:
-            if auth_type == "cookie":
-                name = str(auth.get("name") or "").strip()
-                if not name:
-                    continue
-
-                domain = str(auth.get("domain") or "").strip() or None
-                path = str(auth.get("path") or "/").strip() or "/"
-
-                if domain:
-                    session.cookies.set(
-                        name,
-                        value,
-                        domain=domain,
-                        path=path,
-                    )
-                else:
-                    session.cookies.set(name, value, path=path)
-            else:
-                header_name = (
-                    str(auth.get("header_name") or "Authorization").strip()
-                    or "Authorization"
-                )
-                session.headers.update({header_name: value})
-        finally:
-            # Drop our local plaintext reference as soon as it is applied.
-            value = None
-
-        return True
-
-    return False
-
 
 def dedupe_dicts(
     items: Iterable[Dict[str, Any]],
@@ -1921,7 +1994,7 @@ def cmd_verify(_: argparse.Namespace) -> int:
         errors.append("baseline.active_project tidak sesuai")
     if baseline.get("scope_source") != "01-preparation/scope/scope.yaml":
         errors.append("baseline.scope_source tidak sesuai")
-    if baseline.get("session_source") != "07-authentication/session/session.yaml":
+    if baseline.get("session_source") != "06-authentication/session/session.yaml":
         errors.append("baseline.session_source tidak sesuai")
 
     target = artifact.get("target", {})
@@ -2023,11 +2096,6 @@ def cmd_verify(_: argparse.Namespace) -> int:
     return 0
 
 
-def load_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8-sig") as fh:
-        return json.load(fh)
-
-
 def cmd_remove(_: argparse.Namespace) -> int:
     _, project_path, _, _, _ = get_project_context()
     directory = artifact_dir(project_path)
@@ -2036,8 +2104,6 @@ def cmd_remove(_: argparse.Namespace) -> int:
         print("[INFO] Artifact File Upload Discovery belum ada.")
         return 0
 
-    # Remove only this checklist's artifact directory.
-    import shutil
     shutil.rmtree(directory)
 
     print("[PASS] File Upload Discovery artifact dihapus.")
@@ -2064,6 +2130,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-candidates",
         type=int,
         default=DEFAULT_MAX_CANDIDATES,
+    )
+    p_crawl.add_argument(
+        "--session-id",
+        type=str,
+        default=None,
+        help="Pilih session_id tertentu dari session.yaml untuk autentikasi crawl.",
     )
     p_crawl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p_crawl.add_argument(

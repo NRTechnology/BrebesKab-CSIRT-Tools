@@ -34,29 +34,45 @@ import hashlib
 import json
 import mimetypes
 import re
+import struct
 import sys
 import tempfile
+import zlib
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse, urljoin, parse_qs
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import yaml
-from html.parser import HTMLParser
 
 try:
     SCRIPTS_DIR = Path(__file__).resolve().parents[1]
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
-    from context import load_active_context, get_active_project_path
+    from context import get_active_project_path, load_active_context
     from secrets import decrypt
 except ImportError as exc:
     raise SystemExit(f"[ERROR] Modul context/secrets tidak dapat dimuat: {exc}")
 
+try:
+    from form_data_generator import FormPolicy, generate_form_values, to_payload_dict
+
+    HAS_FORM_DATA_GENERATOR = True
+except ImportError:
+    HAS_FORM_DATA_GENERATOR = False
+
+try:
+    from js_validation_extractor import extract_validation_from_sources
+
+    HAS_JS_EXTRACTOR = True
+except ImportError:
+    HAS_JS_EXTRACTOR = False
+
 
 SCRIPT_NAME = "extension.py"
-SCRIPT_VERSION = "1.1.1"
+SCRIPT_VERSION = "1.3.1"
 CHECKLIST_ID = "10-002"
 CHECKLIST_NAME = "File Upload Extension Validation"
 PHASE_NAME = "10 File Upload"
@@ -179,7 +195,7 @@ TEST_MATRIX: List[Dict[str, Any]] = [
         "category": "script",
         "mime": "application/x-httpd-cgi",
         "content_type": "application/x-httpd-cgi",
-        "payload": b"BREBES_UPLOAD_CGI_MARKER\n",
+        "payload": b"#!/bin/sh\necho Content-Type: text/plain\necho\necho BREBES_UPLOAD_CGI_MARKER\n",
     },
     {
         "id": "zip",
@@ -193,6 +209,10 @@ TEST_MATRIX: List[Dict[str, Any]] = [
 
 
 class ExecutionError(RuntimeError):
+    pass
+
+
+class FormReconstructionError(RuntimeError):
     pass
 
 
@@ -368,7 +388,11 @@ def load_session_data(project_path: Path) -> Dict[str, Any]:
     return data
 
 
-def decrypt_session_candidates(session_data: Dict[str, Any], project_id: str, target_url: str) -> List[Dict[str, str]]:
+def decrypt_session_candidates(
+    session_data: Dict[str, Any],
+    project_id: str,
+    target_url: str,
+) -> List[Dict[str, str]]:
     records = session_data.get("sessions")
     if not isinstance(records, list):
         raise ExecutionError("Field sessions pada session.yaml tidak valid.")
@@ -519,8 +543,33 @@ def choose_field(candidate: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-class FormReconstructionError(RuntimeError):
-    pass
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def generate_valid_png_bytes(width: int = 8, height: int = 8) -> bytes:
+    """Generate a valid minimal benign PNG without external dependencies."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)
+        for x in range(width):
+            raw_rows.extend(((x * 29) & 0xFF, (y * 37) & 0xFF, 160))
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def generate_valid_jpeg_bytes() -> bytes:
+    """Generate a valid minimal benign JPEG SOI/APP0/COM/EOI marker artifact."""
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    comment = b"\xff\xfe\x00\x19BREBES_CSIRT_BENIGN_JPEG"
+    return b"\xff\xd8" + app0 + comment + b"\xff\xd9"
 
 
 class FormHTMLParser(HTMLParser):
@@ -530,7 +579,6 @@ class FormHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.forms: List[Dict[str, Any]] = []
         self._form: Optional[Dict[str, Any]] = None
-        self._control: Optional[Dict[str, Any]] = None
         self._textarea: Optional[Dict[str, Any]] = None
         self._select: Optional[Dict[str, Any]] = None
         self._option: Optional[Dict[str, Any]] = None
@@ -646,27 +694,12 @@ def _is_csrf_control(control: Dict[str, Any]) -> bool:
     )
 
 
-def _safe_length(a: Dict[str, str], default: int = 24) -> int:
-    try:
-        minimum = max(0, int(a.get("minlength", "0") or 0))
-    except ValueError:
-        minimum = 0
-    try:
-        maximum = int(a.get("maxlength", "") or 0)
-    except ValueError:
-        maximum = 0
-    if maximum > 0:
-        return max(1, min(maximum, max(minimum, default)))
-    return max(minimum, default)
-
-
 def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
     """Handle common HTML pattern forms without pretending to be a regex solver."""
     p = pattern.strip()
     if not p:
         return None
 
-    # Common exact character classes.
     m = re.fullmatch(r"\[A-Z\]\{(\d+)(?:,(\d+))?\}", p)
     if m:
         n = int(m.group(1))
@@ -687,7 +720,6 @@ def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
         n = int(m.group(1))
         return "A" * min(maximum, max(n, minimum))
 
-    # Common combined forms such as [A-Z]{3}[0-9]{4}.
     tokens = re.findall(r"\[[^\]]+\]\{(\d+)(?:,(\d+))?\}", p)
     classes = re.findall(r"\[([^\]]+)\]\{", p)
     if tokens and len(tokens) == len(classes):
@@ -700,7 +732,6 @@ def _pattern_value(pattern: str, minimum: int, maximum: int) -> Optional[str]:
         if minimum <= len(value) <= maximum:
             return value
 
-    # Very common literal-prefix pattern: ^ABC[0-9]+$
     m = re.fullmatch(r"\^([A-Za-z]+)\[0-9\]\{(\d+)(?:,(\d+))?\}\$", p)
     if m:
         n = int(m.group(2))
@@ -730,7 +761,6 @@ def _generate_number(a: Dict[str, str]) -> str:
     value = minimum
     if value > maximum:
         value = maximum
-    # Align to step from min where possible.
     if step:
         value = minimum + ((value - minimum) // step) * step
 
@@ -761,8 +791,6 @@ def _generate_control_value(control: Dict[str, Any]) -> Tuple[Optional[str], str
         return original, "hidden_original_value"
 
     if typ in {"password"} or _is_sensitive_name(name):
-        # Do not invent credentials/OTP/secrets. Existing non-empty values are
-        # still not copied into evidence; the caller may classify unresolved.
         return None, "sensitive_field_requires_existing_application_value"
 
     if typ in {"checkbox"}:
@@ -781,10 +809,7 @@ def _generate_control_value(control: Dict[str, Any]) -> Tuple[Optional[str], str
             and x.get("value") != ""
             and "disabled" not in (x.get("attrs") or {})
         ]
-        selected = [
-            x for x in valid
-            if x.get("selected")
-        ]
+        selected = [x for x in valid if x.get("selected")]
         choice = (selected or valid[:1])
         if choice:
             return str(choice[0].get("value") or ""), "select_valid_option"
@@ -844,15 +869,67 @@ def _form_matches(form: Dict[str, Any], page_url: str, action_url: str) -> bool:
     return same_origin(form_action, action_url) and form_action.rstrip("/") == action_url.rstrip("/")
 
 
+def _control_to_generator_field(control: Dict[str, Any]) -> Dict[str, Any]:
+    a = _control_attrs(control)
+    typ = str(control.get("type") or "text").lower()
+    name = str(control.get("name") or "").strip()
+    options: List[str] = []
+    default_val: Optional[str] = str(control.get("value") or "") if "value" in control else None
+
+    if typ == "select":
+        for opt in control.get("options") or []:
+            if not isinstance(opt, dict):
+                continue
+            oa = opt.get("attrs") or {}
+            if "disabled" in oa:
+                continue
+            ov = str(opt.get("value") or "").strip()
+            if ov:
+                options.append(ov)
+                if opt.get("selected") and not default_val:
+                    default_val = ov
+    elif typ == "radio" and default_val:
+        options.append(default_val)
+
+    def _opt_int(raw: str) -> Optional[int]:
+        try:
+            return int(raw) if raw != "" else None
+        except ValueError:
+            return None
+
+    def _opt_float(raw: str) -> Optional[float]:
+        try:
+            return float(raw) if raw != "" else None
+        except ValueError:
+            return None
+
+    return {
+        "name": name,
+        "input_type": typ,
+        "required": "required" in a,
+        "disabled": "disabled" in a,
+        "readonly": "readonly" in a,
+        "pattern": a.get("pattern") or None,
+        "min_value": _opt_float(a.get("min", "")),
+        "max_value": _opt_float(a.get("max", "")),
+        "step": _opt_float(a.get("step", "")),
+        "min_length": _opt_int(a.get("minlength", "")),
+        "max_length": _opt_int(a.get("maxlength", "")),
+        "accept": a.get("accept", ""),
+        "default_value": default_val,
+        "options": options,
+    }
+
+
 def reconstruct_form(
     session: requests.Session,
     candidate: Dict[str, Any],
     timeout: int,
+    seed_key: str = "10-002",
 ) -> Dict[str, Any]:
     """GET the real form and reconstruct valid multipart text fields."""
     page_url = str(candidate.get("page_url") or "").strip()
     action_url = str(candidate.get("action_url") or "").strip()
-    method = str(candidate.get("method") or "POST").upper()
 
     if not page_url or not action_url:
         raise FormReconstructionError("page_url/action_url tidak lengkap.")
@@ -865,16 +942,15 @@ def reconstruct_form(
             f"GET form gagal HTTP {response.status_code}."
         )
 
+    html_text = response.text
     parser = FormHTMLParser()
-    parser.feed(response.text)
+    parser.feed(html_text)
 
     matching = [
         form for form in parser.forms
         if _form_matches(form, page_url, action_url)
     ]
 
-    # Some applications omit action; if there is exactly one form on the page,
-    # safely use it only when its effective action is the candidate action.
     if not matching:
         for form in parser.forms:
             effective = urljoin(page_url, str(form.get("action") or ""))
@@ -904,7 +980,14 @@ def reconstruct_form(
     unresolved: List[Dict[str, str]] = []
     csrf_fields: List[str] = []
 
-    # First pass: normal controls and selected radio/checkbox handling.
+    js_hints: Dict[str, Any] = {}
+    if HAS_JS_EXTRACTOR:
+        try:
+            report = extract_validation_from_sources([html_text])
+            js_hints = report.hints or {}
+        except Exception:
+            js_hints = {}
+
     radio_groups: Dict[str, List[Dict[str, Any]]] = {}
     for control in controls:
         if not isinstance(control, dict):
@@ -913,6 +996,39 @@ def reconstruct_form(
         name = str(control.get("name") or "").strip()
         if typ == "radio" and name:
             radio_groups.setdefault(name, []).append(control)
+
+    generated_map: Dict[str, Any] = {}
+    if HAS_FORM_DATA_GENERATOR:
+        gen_fields = []
+        for control in controls:
+            if not isinstance(control, dict):
+                continue
+            typ = str(control.get("type") or "text").lower()
+            name = str(control.get("name") or "").strip()
+            if not name or typ == "file" or name in file_field_names:
+                continue
+            if typ == "radio":
+                group = radio_groups.get(name) or []
+                selected = next((x for x in group if x.get("checked")), None)
+                if selected is not control:
+                    continue
+            gen_fields.append(_control_to_generator_field(control))
+
+        policy = FormPolicy(
+            preserve_hidden_tokens=True,
+            skip_disabled=True,
+            skip_readonly=True,
+            allow_file_values=False,
+            prefer_dom_options=True,
+            include_optional_fields=True,
+        )
+        generated_map = generate_form_values(
+            fields=gen_fields,
+            hints=js_hints,
+            profile="valid",
+            seed_key=seed_key,
+            policy=policy,
+        )
 
     for control in controls:
         if not isinstance(control, dict):
@@ -925,14 +1041,28 @@ def reconstruct_form(
         if typ == "file" or name in file_field_names:
             continue
 
-        # For radio, only submit one selected/first valid member.
         if typ == "radio":
             group = radio_groups.get(name) or []
             selected = next((x for x in group if x.get("checked")), None)
             if selected is not control:
                 continue
 
-        value, reason = _generate_control_value(control)
+        if typ in {"password"} or _is_sensitive_name(name):
+            value, reason = None, "sensitive_field_requires_existing_application_value"
+        elif HAS_FORM_DATA_GENERATOR and name in generated_map:
+            item = generated_map[name]
+            if item.skipped:
+                value, reason = None, item.reason or "skipped_by_policy"
+            elif item.value is None:
+                value, reason = None, item.reason or "unresolved_generated_value"
+            else:
+                raw_val = item.value[0] if isinstance(item.value, list) else item.value
+                value = "" if isinstance(raw_val, bool) else str(raw_val)
+                reason = f"form_data_generator:{item.source}"
+                if _is_csrf_control(control) and value:
+                    reason = "csrf_from_form"
+        else:
+            value, reason = _generate_control_value(control)
 
         if _is_csrf_control(control):
             if value is None:
@@ -946,8 +1076,6 @@ def reconstruct_form(
             elif "required" in _control_attrs(control):
                 unresolved.append({"name": name, "reason": reason})
         elif value is not None:
-            # Multiple controls with the same name are handled conservatively:
-            # keep the first value for normal scalar fields.
             fields.setdefault(name, value)
         elif "required" in _control_attrs(control):
             unresolved.append({"name": name, "reason": reason})
@@ -969,8 +1097,6 @@ def reconstruct_form(
         })
 
     if not csrf_fields:
-        # CSRF is not necessarily named "csrf"; discover hidden security-token
-        # fields conservatively from the form metadata.
         hidden_names = [
             str(c.get("name") or "")
             for c in controls
@@ -983,8 +1109,6 @@ def reconstruct_form(
             if "token" in n.lower() or "security" in n.lower()
         ]
         if csrf_like:
-            # Keep the actual hidden value already captured; mark it as a
-            # security token in evidence without exposing it.
             csrf_fields.extend(csrf_like)
 
     required_unresolved = [
@@ -1000,6 +1124,8 @@ def reconstruct_form(
         "form_action": urljoin(page_url, str(form.get("action") or "")),
         "method": form.get("method"),
         "field_count": len(controls),
+        "generator_used": "form_data_generator" if HAS_FORM_DATA_GENERATOR else "builtin_fallback",
+        "js_extractor_used": HAS_JS_EXTRACTOR,
         "file_field_names": sorted(file_field_names),
         "csrf_fields": sorted(set(csrf_fields)),
         "fields": fields,
@@ -1027,13 +1153,6 @@ def choose_text_fields(candidate: Dict[str, Any]) -> Dict[str, str]:
     return fields
 
 
-def make_test_file(tmp: Path, test: Dict[str, Any]) -> Path:
-    filename = f"brebes-upload-{test['id']}{test['extension']}"
-    path = tmp / filename
-    path.write_bytes(test["payload"])
-    return path
-
-
 def infer_accept(candidate: Dict[str, Any]) -> List[str]:
     values: List[str] = []
     for item in candidate.get("file_inputs") or []:
@@ -1049,12 +1168,44 @@ def infer_accept(candidate: Dict[str, Any]) -> List[str]:
     return sorted(set(values))
 
 
+def make_test_file(
+    tmp: Path,
+    test: Dict[str, Any],
+    candidate: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, str, str]:
+    """
+    Generate benign test artifact.
+    For normal/benign tests, aligns PNG/JPEG bytes when accept indicates image
+    formats; for extension-matrix tests, preserves the target extension.
+    """
+    ext = str(test["extension"])
+    content_type = str(test["content_type"])
+    payload = bytes(test["payload"])
+    accept = infer_accept(candidate or {})
+
+    if test.get("category") == "normal":
+        if ext in {".jpg", ".jpeg"} or "image/jpeg" in accept or ".jpg" in accept or ".jpeg" in accept:
+            ext = ".jpg"
+            content_type = "image/jpeg"
+            payload = generate_valid_jpeg_bytes()
+        elif "image/png" in accept or ".png" in accept:
+            ext = ".png"
+            content_type = "image/png"
+            payload = generate_valid_png_bytes()
+
+    filename = f"brebes-upload-{test['id']}{ext}"
+    path = tmp / filename
+    path.write_bytes(payload)
+    return path, ext, content_type
+
+
 def upload_one(
     session: requests.Session,
     candidate: Dict[str, Any],
     test: Dict[str, Any],
     timeout: int,
     tmp: Path,
+    seed_key: str = "10-002",
 ) -> Dict[str, Any]:
     action_url = str(candidate["action_url"])
     page_url = str(candidate["page_url"])
@@ -1072,19 +1223,24 @@ def upload_one(
             "reason": "candidate_not_same_origin",
         }
 
-    path = make_test_file(tmp, test)
+    path, effective_ext, effective_content_type = make_test_file(tmp, test, candidate)
     content = path.read_bytes()
 
     print(f"[FILE] Dummy file      : {path}", flush=True)
     print(f"[FILE] Filename         : {path.name}", flush=True)
-    print(f"[FILE] Extension        : {test["extension"]}", flush=True)
-    print(f"[FILE] Category         : {test["category"]}", flush=True)
-    print(f"[FILE] MIME             : {test["mime"]}", flush=True)
+    print(f"[FILE] Extension        : {effective_ext}", flush=True)
+    print(f"[FILE] Category         : {test['category']}", flush=True)
+    print(f"[FILE] MIME             : {test['mime']}", flush=True)
     print(f"[FILE] Size             : {len(content)} bytes", flush=True)
     print(f"[FILE] SHA256           : {sha256_bytes(content)}", flush=True)
 
     try:
-        reconstruction = reconstruct_form(session, candidate, timeout)
+        reconstruction = reconstruct_form(
+            session,
+            candidate,
+            timeout,
+            seed_key=f"{seed_key}:{test['id']}",
+        )
     except (requests.RequestException, FormReconstructionError) as exc:
         return {
             "status": "form_reconstruction_error",
@@ -1121,13 +1277,11 @@ def upload_one(
         flush=True,
     )
 
-    # requests will build multipart/form-data. This is the only write request
-    # performed by this script.
     files = {
         field_name: (
             path.name,
             content,
-            test["content_type"],
+            effective_content_type,
         )
     }
 
@@ -1171,10 +1325,10 @@ def upload_one(
             "page_url": page_url,
             "field_name": field_name,
             "filename": path.name,
-            "extension": test["extension"],
+            "extension": effective_ext,
             "category": test["category"],
             "declared_mime": test["mime"],
-            "content_type": test["content_type"],
+            "content_type": effective_content_type,
             "size_bytes": len(content),
             "sha256": sha256_bytes(content),
         },
@@ -1250,12 +1404,8 @@ def classify_response(
 
 def summarize(results: List[Dict[str, Any]]) -> Dict[str, int]:
     completed = [x for x in results if x.get("status") == "completed"]
-    accepted = [
-        x for x in completed if x.get("accepted_indicator") is True
-    ]
-    blocked = [
-        x for x in completed if x.get("blocked_indicator") is True
-    ]
+    accepted = [x for x in completed if x.get("accepted_indicator") is True]
+    blocked = [x for x in completed if x.get("blocked_indicator") is True]
     request_errors = [x for x in results if x.get("status") == "request_error"]
     review = [
         x for x in results
@@ -1322,6 +1472,14 @@ def cmd_init(_: argparse.Namespace) -> int:
         "methodology": methodology_definition(),
         "toolchain": {
             "mandatory": ["Python", "requests", "PyYAML"],
+            "optional_integrations": [
+                name
+                for name, flag in (
+                    ("form_data_generator", HAS_FORM_DATA_GENERATOR),
+                    ("js_validation_extractor", HAS_JS_EXTRACTOR),
+                )
+                if flag
+            ],
             "external_scanners": [],
             "not_required": [
                 "Nmap",
@@ -1382,6 +1540,8 @@ def cmd_init(_: argparse.Namespace) -> int:
     print(f"[PASS] Executable candidates: {len(candidates)}")
     print(f"[PASS] Session records      : {len(session_records)}")
     print(f"[PASS] Test matrix          : {len(TEST_MATRIX)}")
+    print(f"[PASS] Form generator       : {HAS_FORM_DATA_GENERATOR}")
+    print(f"[PASS] JS extractor         : {HAS_JS_EXTRACTOR}")
     print(f"[PASS] Artifact             : {artifact_path(project_path)}")
     return 0
 
@@ -1465,6 +1625,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     test,
                     args.timeout,
                     tmp,
+                    seed_key=f"{project_id}:c{cidx}",
                 )
 
                 item["candidate_index"] = cidx
